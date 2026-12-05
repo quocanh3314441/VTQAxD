@@ -1,956 +1,2823 @@
-task.wait(15)
--- ==================== GTD FARM SCRIPT + PERFORMANCE OPTIMIZER ====================
--- UNIFIED: 5FPS Optimized Farm Automation + Complete Performance Tweaks
--- SINGLE-MAP MODE: Halloween Event Map (dif_insane, night variant)
--- OPTIMIZED VERSION (INFINITE FARM)
--- NOTE: Axolotl Cave and Castle are intentionally NOT placed. Target = 13 units.
+task.wait(1)
+-- =============================================================
+-- GTD Toxic — COMBINED LOADER
+--   PlaceId 108533757090220 (Garden Tower Defense lobby) → teleport to join pad + fire join remotes
+--   Any other PlaceId (in a match)                       → run GTD Toxic v4.8 (placing, dodging, restart)
+-- =============================================================
 
-local currentversion = "Garden Tower Defense-VTQAxD-5FPS-HALLOWEEN-OPT"
+if not game:IsLoaded() then game.Loaded:Wait() end
 
--- ==================== VECTOR HANDLER ====================
-if not vector or not vector.create then
-    vector = {}
-    function vector.create(x, y, z)
-        return Vector3.new(x, y, z)
-    end
+local LOBBY_PLACE_ID = 108533757090220
+
+if game.PlaceId == LOBBY_PLACE_ID then
+	-- ==================== LOBBY: JOIN A GAME ====================
+	local Players           = game:GetService("Players")
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+	local LocalPlayer   = Players.LocalPlayer
+	local REMOTE_FOLDER = ReplicatedStorage:WaitForChild("RemoteFunctions")
+
+	local JOIN_POS     = Vector3.new(318, 75, 771)
+	local MAP_ID       = "map_dungeon_dojo"
+	local DIFFICULTY   = "dif_apocalypse"
+	local TIMEOUT      = 0.1  -- seconds per remote
+	local RETRY_EVERY  = 10   -- if we are still in the lobby after this many seconds, try again
+
+	-- Invoke without hanging: gives up waiting after `timeout` (the call keeps running in the background)
+	local function invokeWithTimeout(remote, timeout, ...)
+		local done = false
+		local args = table.pack(...)
+		task.spawn(function()
+			pcall(function() remote:InvokeServer(table.unpack(args, 1, args.n)) end)
+			done = true
+		end)
+		local start = os.clock()
+		while not done and (os.clock() - start) < timeout do
+			task.wait()
+		end
+		return done
+	end
+
+	local function fireNumbered(prefix, ...)
+		for i = 1, 50 do
+			local remote = REMOTE_FOLDER:FindFirstChild(prefix .. i)
+			if remote and remote:IsA("RemoteFunction") then
+				invokeWithTimeout(remote, TIMEOUT, ...)
+			end
+		end
+	end
+
+	local attempt = 0
+	while game.PlaceId == LOBBY_PLACE_ID do
+		attempt = attempt + 1
+		print(string.format("[Lobby] Join attempt %d — teleporting to join pad...", attempt))
+
+		local char = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+		local hrp = char:WaitForChild("HumanoidRootPart", 5)
+		if hrp then
+			hrp.CFrame = CFrame.new(JOIN_POS)
+		else
+			char:MoveTo(JOIN_POS)
+		end
+		task.wait(0.2)
+
+		print("[Lobby] Firing LobbySetMap remotes...")
+		fireNumbered("LobbySetMap_", MAP_ID, DIFFICULTY, false, false, false)
+
+		print("[Lobby] Firing StartLobby remotes...")
+		fireNumbered("StartLobby_")
+
+		print("[Lobby] Done — waiting for teleport...")
+		task.wait(RETRY_EVERY)   -- the teleport ends this script; if it didn't happen, loop and retry
+	end
+	return
 end
 
--- ==================== SERVICES (cached once) ====================
-local Players             = game:GetService("Players")
-local TeleportService     = game:GetService("TeleportService")
-local VirtualUser         = game:GetService("VirtualUser")
-local Workspace           = game:GetService("Workspace")
-local RunService          = game:GetService("RunService")
-local PathfindingService  = game:GetService("PathfindingService")
-local Lighting            = game:GetService("Lighting")
-local ReplicatedStorage   = game:GetService("ReplicatedStorage")
+-- ==================== IN GAME: GTD Toxic v4.8 ====================
+-- =============================================================
+-- GTD Toxic v4.8 — Front/Side-Only Dodging + Circle Kiting + Lost-Unit Recovery + Wall Avoidance + FAST REACTION
+--                  + CORNER ESCAPE ROUTE + FLEXIBLE DODGE DISTANCE (20%) + SMOOTHER/FASTER HEADING + SPAWNER KEEP-OUT (5 studs)
+-- 15 UNITS: 3x Frozen Spike → Lucky Plant → Poison Plant → 3x beehive
+--           → 2x Volcanic Eyeball → 2x Sea Dragon → 2x Life Crystal → Frozen Spike
+-- + AUTO RESTART (single guarded pipeline: "Again" button → difficulty vote)
+-- + ALTERNATING EXACT / 5% RANDOMIZED RETRY + FIXED MISSING-UNIT MATCHING
+-- + AUTO-UPGRADE EVERY 10s WHEN > 10 UNITS PLACED
+-- + FAST REACTION: new enemies are tracked in ~30ms, assumed dangerous until measured, projected for ping,
+--   and a sudden threat triggers EMERGENCY mode (wide escape cone, no commitment, committed sidestep)
+-- + WALL AVOIDANCE: every collidable part in Map.ActiveModule.Walls is an obstacle (auto-found, random context id)
+-- + LOST-UNIT RECOVERY: counter drops (15→14, 13…) → try EVERY place remote until full again
+-- + SPAWNERS: every child of Map.ActiveModule.Spawners is kept >= 5 studs away (auto-found, random context id)
+-- + CORNERED → EMERGENCY ESCAPE: picks the direction with the FEWEST enemies and commits to it (no pacing)
+-- + NEVER TURNS BACK / NEVER STOPS: every dodge, breakout and detour stays in the forward/side cone of the circle, so enemies
+--   that missed you end up BEHIND you and you keep circling the units (they get killed by the units)
+-- + FLEXIBLE DODGE RADIUS: routes that need no big turn may pass up to 20% closer (smaller turns, less hesitation)
+-- + ANTI-FREEZE: a swarm of fast enemies = instant escape route; if you are barely moving while enemies are close
+--   it forces a committed dash; emergency headings are held briefly so left/right flip-flopping can't stall you
+-- + PLAY AREA = union of workspace.Contexts[<random id>].Map.Placeable parts (auto-found)
+-- + v4.3 ROAM MODE: no fixed circle any more. You roam freely and dodge, but always stay within 45 studs of your
+--   units (leash). Near the leash edge the heading curves back in, so you never stop and never U-turn.
+-- + v4.4 FLEXIBLE LEASH: when an enemy is about to get into attack range, the leash grows up to +25% so you can
+--   escape; once safe it shrinks back gradually (never yanks you back mid-escape)
+-- + v4.7 BOSS DANGER MODE: more than 5 bosses alive ("boss" in the name) → leash radius +100% (double) until they thin out
+-- + FASTER: steering runs BEFORE physics each frame (PreSimulation), MoveTo refresh every 50 ms / 0.25 studs,
+--   emergency reaction starts earlier (1.2 s to impact)
+-- =============================================================
 
-local LocalPlayer = Players.LocalPlayer
+-- Kill any previous run (also invalidates its spawned loops via RUN_ID)
+if _G.GTD_STOP_ALL then pcall(_G.GTD_STOP_ALL) end
+
+local RUN_ID = (_G.GTD_RUN_ID or 0) + 1
+_G.GTD_RUN_ID      = RUN_ID
+_G.GTD_STOP        = false
+_G.GTD_CONNECTIONS = {}
+-- parts whose CanCollide we turned off (restored on STOP). Weak keys: a destroyed part is forgotten, not kept alive forever
+_G.GTD_NOCLIP_PARTS = setmetatable({}, { __mode = "k" })
+
+local function registerConnection(conn)
+    if not conn then return conn end
+    local list = _G.GTD_CONNECTIONS
+    list[#list + 1] = conn
+    if #list > 64 then   -- every respawn / restart adds some: keep only the ones still connected
+        local live = {}
+        for _, c in ipairs(list) do
+            local ok, connected = pcall(function() return c.Connected end)
+            if ok and connected then live[#live + 1] = c end
+        end
+        _G.GTD_CONNECTIONS = live
+    end
+    return conn
+end
+-- Stops if STOP was pressed OR a newer instance of the script has started
+local function shouldStop() return _G.GTD_STOP == true or _G.GTD_RUN_ID ~= RUN_ID end
+
+function _G.GTD_STOP_ALL()
+    _G.GTD_STOP = true
+    for _, conn in ipairs(_G.GTD_CONNECTIONS) do
+        pcall(function() conn:Disconnect() end)
+    end
+    _G.GTD_CONNECTIONS = {}
+
+    local lp = game:GetService("Players").LocalPlayer
+    local char = lp and lp.Character
+    if char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hum and hrp then pcall(function() hum:MoveTo(hrp.Position) end) end
+    end
+    if lp then
+        local pg = lp:FindFirstChild("PlayerGui")
+        if pg then
+            local btn = pg:FindFirstChild("GTD_StopButton")
+            if btn then btn:Destroy() end
+        end
+    end
+    -- Give back collision only on parts noclip actually switched off
+    for part in pairs(_G.GTD_NOCLIP_PARTS or {}) do
+        pcall(function() part.CanCollide = true end)
+    end
+    _G.GTD_NOCLIP_PARTS = {}
+    -- Turn 3D rendering back on so the screen isn't left blank
+    pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(true) end)
+    -- Our handlers back to the game's frame rate
+    if WService and WService.setmovefps then pcall(WService.setmovefps, 0) end
+    print("[GTD] ⛔ ALL LOOPS STOPPED")
+end
+
+task.wait(2)
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService        = game:GetService("RunService")
+local LocalPlayer       = Players.LocalPlayer
+
+-- Position vector for the PlaceUnit remote (no global pollution)
+local vecCreate = (vector and vector.create) or Vector3.new
 
 -- ==================== CONFIG ====================
-local LOBBY_PLACE_ID = 108533757090220
-local FPS_MULTIPLIER = 4          -- Multiply all waits by 4x for 5 FPS stability
+local UNIT_TARGET         = 15
+local AUTO_UPGRADE_MIN    = 10        -- invoke SetAutoUpgradeAll(true) when unit count > 10
+local AUTO_UPGRADE_PERIOD = 10        -- seconds between auto-upgrade calls once > 10 units
+local PLACE_TIMEOUT       = 1.0       -- wait for unit-count change after a place attempt
+local FAIL_MIN_WAIT       = 0.1       -- min pause after a failed place (then waits on cash change)
+local FAIL_MAX_WAIT       = 0.5       -- max wait for a cash change before retrying anyway
+local MAX_RANDOM_RETRIES  = 1         -- retries per unit before advancing (first try = random, retry = EXACT spot)
+local PLACE_RANDOM_PCT    = 0.10      -- every placement is offset by up to ±10% of the slot's X and Z
+local IDLE_POLL           = 0.4       -- poll rate once all units are placed
+local MATCH_RADIUS        = 2.2       -- a placed unit within this (+ the random offset) of a slot counts as that slot
 
--- Sequential lobby remote suffix walk: 1 -> 100 -> wrap, advancing every 0.1s
-local LOBBY_REMOTE_SUFFIX_MIN = 1
-local LOBBY_REMOTE_SUFFIX_MAX = 100
-local LOBBY_SUFFIX_REROLL_GAP = 0.1
+-- Lost-unit recovery (e.g. the boss deletes units mid-round)
+local RECOVERY_ENABLED    = true      -- unit counter drops (but not to 0) → try ALL slots until full again
+local RECOVERY_TIMEOUT    = 45        -- give up the brute-force sweeps after this many seconds (normal placing continues)
 
--- Current suffix walk state (nil until a full valid set is resolved)
-local LOBBY_REMOTE_SUFFIX = nil
-local lobbySuffixCursor   = LOBBY_REMOTE_SUFFIX_MIN
+local AUTODIFFICULTY      = true
+local AUTORESTART         = true
+local VOTE_DIFFICULTY     = "dif_apocalypse"
+local VOTE_DELAY          = 2         -- seconds between clicking Again and the difficulty vote
+local GAME_OVER_CONFIRM   = 1.0       -- max units must stay at 0 this long before restarting
+local RESTART_COOLDOWN    = 15        -- never restart more often than this
+local AGAIN_SPAM_TIMEOUT  = 8         -- max seconds spent clicking "Again"
 
--- Join Pad UI Logic Config
-local JOIN_PAD_POS = Vector3.new(170, 68, 770)
-local BOUNCE_POS   = Vector3.new(107, 66, 1023)
+local ENEMY_PREFIX        = "enemy_"
+local LOOKAHEAD           = 80
+local OUTSIDE_RETURN_TIME = 0.25
+local NOCLIP_ENABLED      = true      -- walk through walls/props so you never get stuck
 
--- Autoskip timing (wall-clock seconds, not loop iterations)
-local SKIP_ARM_DELAY = 3
-local SKIP_RETRY_GAP = 1
+-- ---- Which enemies matter: FRONT and SIDES only ----
+local IGNORE_BEHIND       = false      -- enemies behind you are completely ignored
+local BEHIND_ENTER_COS    = -0.30     -- enemy > ~107° off your heading → "behind" (ignored)
+local BEHIND_EXIT_COS     = -0.10     -- ...and it must come back within ~96° to count again (no flicker)
+local BEHIND_TRACK_RADIUS = 35        -- behind-enemies are still tracked this close, ONLY to avoid running into them
+local BEHIND_TOWARD_COS   = 0.20      -- a route heading within ~78° of a behind-enemy counts it as a threat
 
-local autojoinmap         = true
-local autoselectmap       = false -- Disabled: UI clicks handle the lobby join now
-local autodifficulty      = true
-local autospeedchange     = true
-local autolowgraphics     = true
-local autoskipwaves       = true
-local autorestart         = true
-local autowindojo         = true
-local autoseedstracker    = true
-local autoCloseUnitViewer = true
-local antiAfkEnabled      = true
+-- Steering
+local DODGE_RADIUS        = 25
+local DODGE_RADIUS_SQ     = DODGE_RADIUS * DODGE_RADIUS
+local PANIC_RADIUS        = 22        -- enter panic when an enemy is this close
+local PANIC_EXIT_RADIUS   = 20       -- ...and only leave panic past this (prevents flip-flopping)
+local PANIC_RADIUS_SQ     = PANIC_RADIUS * PANIC_RADIUS
+local PANIC_EXIT_SQ       = PANIC_EXIT_RADIUS * PANIC_EXIT_RADIUS
+local ALLOW_REVERSAL      = true     -- true = may flip the lap direction
+local MIN_FORWARD_DOT     = -0.25     -- escape routes must stay within ~105° of forward
+local CORNER_FORWARD_DOT  = -0.35     -- slightly wider cone allowed in corner zones
+local HORIZON_TIME        = 1.1       -- seconds ahead each escape route is simulated
+local THREAT_SCALE        = 180
+local SCAN_RADIUS         = 60        -- radius used only by the perimeter-reversal check
+local SCAN_RADIUS_SQ      = SCAN_RADIUS * SCAN_RADIUS
+local TTC_WINDOW          = 1.6
 
--- ==================== STATE ====================
-local isTeleporting              = false
-local setupCompletedThisRound    = false
-local processedMatchThisRound    = false
-local maxUnitsReachedThisRound   = 0
-local isSpammingRestart          = false
-local hasToggledSpeed            = false
-local hasToggledSkip             = false
-local hasEverToggledSkipThisSession = false
-local optimizationsApplied       = false
-local skipWavesToggled           = false
-local hasToggledAutoUpgrade      = false   -- only toggle AutoUpgradeAll once per round
+-- ---- Batch detour: a clump of enemies ahead → one committed, WIDE turn around it ----
+local BATCH_ENABLED       = false
+local BATCH_MIN_COUNT     = 3         -- this many enemies in your lane = a batch (was 4: react to smaller packs)
+local BATCH_RANGE         = 35        -- studs ahead to look for a batch (was 25: see packs earlier)
+local BATCH_LATERAL       = 28        -- ...and this far to either side of your lane
+local BATCH_MARGIN        = 14        -- clearance wanted when passing the batch's edge
+local BATCH_STICKY        = 0.8       -- stay in detour mode this long after the batch was last seen
+local BATCH_DODGE_RADIUS  = 22        -- larger safety radius while detouring (was 13 = SMALLER than normal)
+local BATCH_HORIZON       = 1.6       -- plan further ahead while detouring
+local BATCH_FORWARD_DOT   = -0.30     -- wider turning cone while detouring (~107°), still never back
+local BATCH_COMMIT_TIME   = 0.9       -- hold the detour heading longer
+local BATCH_SWITCH_MARGIN = 40        -- ...and need a much better route to abandon it
+local BATCH_SIDE_STICK    = 10        -- cost bonus for keeping the chosen detour side
+local BATCH_ALIGN_WEIGHT  = 44        -- how strongly routes are pulled toward the detour
 
-local skipArmedAt                = nil
-local lastSkipTryAt              = 0
+-- ---- Packs: never run INTO a group of enemies ----
+-- Each route is checked at 3 points ahead; enemies are moved forward to the time you would get there.
+-- 3+ enemies near one point = a pack. The cost grows with the SQUARE of the pack size (a pack of 5 is far
+-- worse than 5 lone enemies), and a big pack right ahead blocks the route completely.
+local PACK_ENABLED        = true
+local PACK_RADIUS         = 12        -- enemies within this of a point on the route count as one group
+local PACK_MIN            = 3         -- this many together = a pack
+local PACK_PROBES         = { 8, 16, 26 }   -- studs ahead along each route
+local PACK_PROBE_W        = { 1.5, 1.0, 0.6 } -- near packs matter more
+local PACK_WEIGHT         = 45        -- score cost per (size - 1)^2
+local PACK_HARD           = 4         -- a pack this big at the first point = big extra cost on that route
+local PACK_HARD_PENALTY   = 600       -- (was a hard block: with only 3 directions a pack could block ALL of them,
+                                      --  and the "everything blocked" fallback ignored enemies → ran back into them)
+local PACK_SCAN           = 45        -- only enemies this close can form a pack on your route
 
-local totalMatchesFinished   = 0
-local matchesFinishedLabel   = nil
-local currentMapLabel        = nil
+-- ---- Get away: prefer the direction that keeps you FARTHEST from every enemy ----
+-- Each direction is followed 0.5 / 1.0 / 1.5 s ahead (enemies keep moving too); its "clearance" is the
+-- closest any enemy gets to you on that run. Bigger clearance = higher score, so the bot picks the way out
+-- that gets furthest away. Above AWAY_CAP studs you are already safe, so it stops mattering.
+local AWAY_ENABLED        = true
+local AWAY_TIMES          = { 0.5, 1.0, 1.5 }  -- seconds ahead checked along each direction
+local AWAY_WEIGHT         = 4                  -- score per stud of clearance from the nearest enemy
+local AWAY_CAP            = 40                 -- clearance above this counts the same
+local AWAY_EMERGENCY_MULT = 2                  -- in an emergency, getting away matters twice as much
 
--- ==================== CACHE SYSTEM ====================
-local cache = {
-    remotes = {
-        placeUnit          = nil,
-        upgradeAll         = nil,
-        voteDifficulty     = nil,
-        changeTickSpeed    = nil,
-        changeSetting      = nil,
-        lobbySetMap        = nil,
-        lobbySetMaxPlayers = nil,
-        startLobby         = nil,
-        skipWave           = nil,
-    },
-    ui = {
-        againBtn          = nil,
-        autoSkipBtn       = nil,
-        autoUpgradeAllBtn = nil,
-        unitViewerClose   = nil,
-        unitsLabel        = nil,
-        hotbarItems       = nil,
-    }
-}
+-- Anti-hesitation & corner unstuck
+local COMMIT_TIME         = 0.55      -- hold a chosen heading this long (was 0.35)
+local SWITCH_MARGIN       = 32        -- ...unless another is better by this much (was 20)
+local REVERSE_PENALTY     = 35
 
-local function refreshRemoteCache()
-    local ok, RF = pcall(function()
-        return ReplicatedStorage:WaitForChild("RemoteFunctions", 6)
-    end)
-    if not ok or not RF then return end
+-- Fast reaction (sudden enemies)
+local NEW_ENEMY_ASSUMED_SPEED = 90    -- first sighting, velocity unknown: assume it rushes at you at this speed
+local NEW_ENEMY_SMOOTHING     = 0.9   -- learn a new enemy's velocity fast during its first samples
+local LATENCY_COMP            = 0.12  -- enemies are seen this many seconds late (ping + replication): project them ahead
+local EMERGENCY_TTC           = 1.2   -- a front/side enemy this close to hitting you = EMERGENCY (was 0.9: react earlier)
+local EMERGENCY_FORWARD_DOT   = -0.30 -- emergency escape cone (~107°): wider than normal, but NEVER back toward where you came from
+local EMERGENCY_HARD_PROBES   = 1     -- in an emergency only the first probe is a hard area limit
+local SIDE_COMMIT_TIME        = 0.9   -- after sidestepping left/right around an enemy, keep that side this long
+local SIDE_COMMIT_BONUS       = 30    -- score bonus for routes on the remembered side (stops left/right dithering)
+local PREDICTION_TIME     = 0.28
+local CLOSING_BOOST       = 1.5
+local TTC_MAX_WEIGHT      = 1.75
+local VEL_SMOOTHING       = 0.55
+local ENEMY_CULL_RADIUS   = 75
+local STEER_HYSTERESIS    = 22        -- bonus for routes close to the current heading (was 12)
+local MOVE_REFRESH_DIST   = 0.25       -- re-issue MoveTo when the target moved this far (was 1.0)
+local MOVE_REFRESH_AGE    = 0.05        -- ...or after this many seconds (was 0.20)
+-- Only these directions are scored, in degrees relative to where you want to go (0 = straight on).
+-- 3 directions instead of 32 = ~10x less steering work. Add angles back (e.g. { 0, 35, -35, 70, -70 }) to dodge better.
+local DIR_ANGLES          = { 0, 55, -55 }
+local ESCAPE_ANGLES       = { 0, 90, -90 }   -- cornered: straight on, hard left, hard right
+local NUM_CANDIDATES      = #DIR_ANGLES
+local REVERSAL_CHECK_ARC  = 40
+local REVERSAL_COOLDOWN   = 3.0
+local DEFAULT_WALKSPEED   = 16
+local CORNER_MARGIN       = 8.0
+local STUCK_CHECK_WINDOW  = 0.75
+local STUCK_MIN_MOVE      = 1.5
 
-    cache.remotes.placeUnit      = RF:FindFirstChild("PlaceUnit")
-    cache.remotes.upgradeAll     = RF:FindFirstChild("UpgradeAll")
-    cache.remotes.voteDifficulty = RF:FindFirstChild("PlaceDifficultyVote")
-    cache.remotes.changeSetting  = RF:FindFirstChild("ChangeSetting")
+-- ---- v3.9: flexible dodge, smoother pathing, cornered escape, spawner keep-out ----
+local DODGE_FLEX          = 0.20      -- a route that needs (almost) no turn may pass up to 20% closer than DODGE_RADIUS
+local SMOOTH_ALPHA        = 1      -- heading blend per 60 Hz frame (1 = no smoothing). Emergencies/breakouts skip it
+local REFINE_HEADING      = false     -- parabolic interpolation between the 32 rays → a heading between rays, not a 11° snap
+local ROUTE_ENEMY_RADIUS  = 120        -- route scoring ignores enemies farther than this (speed)
 
-    local RE = ReplicatedStorage:FindFirstChild("RemoteEvents")
-    cache.remotes.changeTickSpeed = RE and RE:FindFirstChild("ChangeTickSpeed") or nil
+local BREAKOUT_ENABLED    = true      -- cornered = even the best route is dangerous → pick least-enemy direction and commit
+local CORNERED_THREAT     = 1.2       -- best-route threat at/above this = cornered (~one enemy on a collision course)
+local BREAKOUT_COMMIT     = 0.9       -- hold the breakout direction this long (seconds)
+local BREAKOUT_HORIZON    = 1.5       -- seconds simulated per escape direction
+local BREAKOUT_CONTACT    = 6         -- an enemy passing within this many studs counts as "hits me"
+local BREAKOUT_EXPOSURE_W = 100       -- cost per enemy that would reach you
+local BREAKOUT_ROOM_W     = 0.6       -- bonus per stud of free room ahead
+local BREAKOUT_STICK      = 30        -- bonus for keeping the current breakout direction
+local BREAKOUT_MIN_FWD    = -0.20     -- breakout directions must stay forward/side of the circle (no U-turns)
+-- ---- v4.0: anti-freeze (many fast enemies rushing at once) ----
+local EMERGENCY_COMMIT        = 0.2  -- even in an emergency, hold a heading this long...
+local EMERGENCY_SWITCH_MARGIN = 55    -- ...unless another route is better by this much (stops left/right flip-flop = standing still)
+local MOMENTUM_BONUS          = 18    -- emergency: bonus for routes along the way you are ALREADY moving
+local SWARM_COUNT             = 3     -- this many fast enemies closing in at once = take the escape route immediately
+local SWARM_RADIUS            = 35    -- ...counted within this many studs
+local SWARM_SPEED_FRAC        = 0.9   -- "fast" = at least 90% of your walk speed
+local STALL_SPEED_FRAC        = 0.35  -- moving slower than 35% of walk speed...
+local STALL_TIME              = 0.2   -- ...for this long while enemies are near = STALLED → forced dash
+local STALL_DANGER_RADIUS     = 30    -- "enemies near" for the stall check
+local BREAKOUT_MIN_HOLD       = 0.3  -- an escape route is held at least this long before it can be dropped
+local BREAKOUT_WIDE_FWD       = -0.60 -- if no forward/side escape exists (or you are stalled) allow up to ~127° off the circle
+local BREAKOUT_CPA_SAFE       = 12    -- near misses closer than this also count (fewer close passes = less HP lost)
+local MIN_RUN_DIST        = 6         -- the move target is never closer than this → you never stand still
 
-    local suffix = "_" .. tostring(lobbySuffixCursor)
+-- ---- Low-FPS stability (tuned for ~10 FPS) ----
+local FPS_CAP             = 25        -- the GAME runs this many frames a second (fewer = fewer points)
+local MOVE_FPS            = 60        -- W Service: OUR steering/noclip handlers run this often (60 max, 0 = off)
+local TRACK_EVERY         = 30        -- seconds between WService.track refreshes (Wins/Losses on Track stats)
+local MAP_SCAN_TIMEOUT    = 15        -- map is scanned ONCE: wait at most this long for walls/spawners to load, then lock
+local RESCAN_DELAY        = 5         -- after "Again": wait this many seconds, then scan the map once more
+local STEER_HZ            = 25        -- route decisions per second when calm (emergencies: every MOVE_FPS frame)
+local VERBOSE             = false     -- false = no repeating console spam (printing is slow at low FPS)
+local LOWFPS_PAD_MAX      = 6         -- max extra dodge radius added to cover frame lag (studs)
+local SAFE_CELL           = 0.5       -- area/wall/spawner checks are cached on a grid this fine (studs)
 
-    local setMap   = RF:FindFirstChild("LobbySetMap"        .. suffix)
-    local setMax   = RF:FindFirstChild("LobbySetMaxPlayers" .. suffix)
-    local startLob = RF:FindFirstChild("StartLobby"         .. suffix)
+local SPAWNERS_ENABLED    = false
+local SPAWNER_MARGIN      = 1         -- keep at least this far from every spawn point (studs)
+local SPAWNER_HARD_DIST   = 1         -- a route entering the margin within this many studs is never used
+local SPAWNER_LOOK_DIST   = 1        -- ...a route entering it within this gets a penalty
+local SPAWNER_MAX_SIZE    = 80        -- ignore giant parts in the folder (a floor/zone is not a spawn point)
 
-    if setMap and setMax and startLob then
-        cache.remotes.lobbySetMap        = setMap
-        cache.remotes.lobbySetMaxPlayers = setMax
-        cache.remotes.startLobby         = startLob
-        LOBBY_REMOTE_SUFFIX              = lobbySuffixCursor
-    else
-        cache.remotes.lobbySetMap        = nil
-        cache.remotes.lobbySetMaxPlayers = nil
-        cache.remotes.startLobby         = nil
-        LOBBY_REMOTE_SUFFIX              = nil
-    end
+local PROBE_DIST   = { 6, 12, 18 }
+local PROBE_OOB    = { 240, 120, 60 }
+
+-- ==================== PLAY AREA + PATH CONFIG ====================
+-- The play area is the UNION of every part inside  workspace.Contexts[<random id>].Map.Placeable
+-- (the id changes every game, so it is searched for automatically).
+local MANUAL_BOUNDS       = nil       -- e.g. { minX = -77.5, maxX = 58, minZ = -34, maxZ = 46.5 } (overrides auto)
+local AREA_MARGIN         = 1.5       -- stay at least this far inside the area's edge
+local HARD_PROBES         = 2         -- a route whose first N probes leave the area is never used
+
+-- Walls: every collidable part inside  workspace.Contexts[<random id>].Map.ActiveModule.Walls  is an obstacle
+local WALLS_ENABLED       = false
+local WALL_MARGIN         = 5       -- stay this far from any wall face (fatter than your body)
+local WALL_HARD_DIST      = 5        -- a route that hits a wall within this many studs is never used
+local WALL_SOFT_DIST      = 0         -- ...a route that hits one within this gets a penalty
+
+-- No-threat behaviour: run a circle around the placed units so they can hit you
+local USE_CIRCLE_PATH     = true      -- (circle only used as the 'inward' point now; ROAM_MODE replaces the lap)
+
+-- Roam mode: no lap; dodge freely but stay within LEASH_RADIUS of your units
+local ROAM_MODE           = false
+local LEASH_RADIUS        = 60        -- never go farther than this from the centre of your units (studs)
+local LEASH_FLEX          = 0      -- in danger the leash may grow up to +25% (70 → 87.5 studs)
+local ENEMY_ATTACK_RANGE  = 15         -- enemies hit you from about this far (studs)
+local LEASH_DANGER_TIME   = 0.6       -- DANGER = an enemy will be in attack range within this many seconds
+local LEASH_HOLD          = 1.0       -- keep the bigger leash this long after the danger is gone
+local LEASH_SHRINK_RATE   = 6         -- then shrink back at this many studs per second
+local BOSS_DANGER_COUNT   = 5         -- MORE than this many bosses alive = DANGER MODE
+local BOSS_SUFFIX         = "king"    -- a boss = an enemy whose name contains this anywhere (any case)
+local MASS_LEASH_FLEX     = 1.00      -- in danger mode the leash grows +100% (45 → 90 studs)
+local LEASH_SOFT          = 0.70      -- past 70% of the leash the heading starts curving back in
+local CIRCLE_RADIUS       = 35      -- 35 studs ACROSS (set 35 here if you meant a 35-stud radius)
+local CIRCLE_MIN_RADIUS   = 2         -- smallest circle allowed when the area is tight
+local CIRCLE_MOVE_LOOK    = 14        -- move-target distance while circling
+
+-- Fallback rectangle, only used until the Placeable parts are found
+local DEFAULT_MIN_X  = -77.5
+local DEFAULT_MAX_X  = 58
+local DEFAULT_MIN_Z  = -34
+local DEFAULT_MAX_Z  = 46.5
+
+-- ==================== SHARED STATE ====================
+local RECT_MIN_X, RECT_MAX_X = DEFAULT_MIN_X, DEFAULT_MAX_X
+local RECT_MIN_Z, RECT_MAX_Z = DEFAULT_MIN_Z, DEFAULT_MAX_Z
+
+local W     = RECT_MAX_X - RECT_MIN_X
+local H     = RECT_MAX_Z - RECT_MIN_Z
+local PERIM = 2 * (W + H)
+
+local footprints       = {}          -- one oriented rectangle per Placeable part
+local walls            = {}          -- one oriented rectangle per wall part
+local spawners         = {}          -- one oriented rectangle per enemy spawn point
+local leashR, leashDangerUntil, lastLeashT = LEASH_RADIUS, 0, 0   -- current (flexible) leash radius
+local aliveBossCount, massDanger = 0, false             -- living bosses on the map / danger mode on?
+local leashOn, leashCX, leashCZ = false, 0, 0   -- 45-stud circle around your units you must stay inside
+local areaCenterX, areaCenterZ = 0, 0
+local circleCX, circleCZ, circleR = 0, 0, CIRCLE_RADIUS
+local pathLook         = LOOKAHEAD   -- lookahead along the lap path (shorter on a circle)
+
+local outsideSince     = nil
+local perimeterDir     = 1
+local lastReversalTime = 0
+local lastBestDir      = nil
+local lastMoveTarget   = nil
+local lastMoveTime     = 0
+local panicActive      = false
+local committedUntil   = 0
+local stuckAnchorPos   = nil
+local stuckAnchorTime  = 0
+local lastJumpTime     = 0
+local scores           = {}
+local threats          = {}          -- per-candidate threat of the last evaluation (used by the cornered check)
+local breakoutDir, breakoutUntil = nil, 0
+local breakoutStart, stallSince = 0, nil
+local lastMoveDir, lastSmoothT   = nil, 0
+local emergencyNow     = false       -- true while a sudden threat is being dodged
+local dodgeSide, dodgeSideUntil = 0, 0   -- remembered sidestep side (+1 / -1)
+local detourSide, detourLat, detourAlong, batchUntil = 0, 0, 0, 0
+local fwdX, fwdZ       = 1, 0        -- lap heading (perimeter tangent), used to decide "behind"
+local gameRunning      = true        -- false while the game is over / restarting
+local frameDt, lastFrameT = 1 / 60, 0   -- smoothed frame time (≈0.1 at 10 FPS)
+local lagComp          = LATENCY_COMP   -- ping + frame lag: how far enemies are projected ahead
+
+local cachedHRP        = nil
+local cachedHum        = nil
+local charPartSet      = {}          -- character BaseParts (added AND removed, so it never grows)
+local charConns        = {}          -- this character's connections (cut on respawn)
+
+-- enemy tracker state (declared early: the bounds detector excludes this folder)
+local activeEnemies    = {}
+local entitiesFolder   = nil
+local folderConns      = {}
+local lastBindTry      = 0
+local enemySnapshots   = {}          -- pooled tables: no per-frame allocation
+local snapCount        = 0
+
+-- ==================== PLAY AREA (union of the map's Placeable parts) ====================
+local function recomputePerimeterConstants()
+    W = math.max(10, RECT_MAX_X - RECT_MIN_X)
+    H = math.max(10, RECT_MAX_Z - RECT_MIN_Z)
+    PERIM = 2 * (W + H)
 end
 
-local function refreshUICache()
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    if not pg then return end
-
-    local gameGui = pg:FindFirstChild("GameGui")
-    if gameGui then
-        local screen   = gameGui:FindFirstChild("Screen")
-        local middle   = screen and screen:FindFirstChild("Middle")
-        local gameEnd  = middle and middle:FindFirstChild("GameEnd")
-        local items    = gameEnd and gameEnd:FindFirstChild("Items")
-        local frame    = items and items:FindFirstChild("Frame")
-        local actions  = frame and frame:FindFirstChild("Actions")
-        local itemsSub = actions and actions:FindFirstChild("Items")
-        cache.ui.againBtn = itemsSub and itemsSub:FindFirstChild("Again")
-
-        local bottom = screen and screen:FindFirstChild("Bottom")
-        cache.ui.unitsLabel = bottom and bottom:FindFirstChild("Units")
-
-        local inventory = bottom and bottom:FindFirstChild("Inventory")
-        cache.ui.hotbarItems = inventory and inventory:FindFirstChild("Items")
-
-        local unitViewer = bottom and bottom:FindFirstChild("UnitViewer")
-        cache.ui.unitViewerClose = unitViewer and unitViewer:FindFirstChild("Close")
-
-        -- cache AutoUpgradeAll toggle button (Middle.UnitManager.Items.Frame.Actions.Items.AutoUpgradeAll)
-        local um      = middle and middle:FindFirstChild("UnitManager")
-        local umItems = um and um:FindFirstChild("Items")
-        local umFrame = umItems and umItems:FindFirstChild("Frame")
-        local umActs  = umFrame and umFrame:FindFirstChild("Actions")
-        local umActIt = umActs and umActs:FindFirstChild("Items")
-        cache.ui.autoUpgradeAllBtn = umActIt and umActIt:FindFirstChild("AutoUpgradeAll")
-    end
-
-    local ok, btn = pcall(function()
-        return pg.GameGuiNoInset.Screen.Top.WaveControls.WaveControls.AutoSkip
-    end)
-    cache.ui.autoSkipBtn = ok and btn or nil
+local function pointInFootprint(f, x, z)
+    local dx, dz = x - f.cx, z - f.cz
+    return math.abs(dx * f.ax + dz * f.az) <= f.hu and math.abs(dx * f.bx + dz * f.bz) <= f.hv
 end
 
-refreshRemoteCache()
-task.defer(refreshUICache)
-
--- ==================== UTILITIES ====================
-local function adaptiveWait(baseSeconds)
-    task.wait(baseSeconds * FPS_MULTIPLIER)
-end
-
-local function updateMatchCounterUI()
-    if matchesFinishedLabel then
-        matchesFinishedLabel.Text = "Total Matches: " .. tostring(totalMatchesFinished)
-    end
-end
-
-local function clickButton(btn)
-    if not btn then return false end
-    if btn.MouseButton1Click then
-        if pcall(firesignal, btn.MouseButton1Click) then return true end
-    end
-    if btn.Activated then
-        if pcall(firesignal, btn.Activated) then return true end
+-- Raw test: is this point on ANY Placeable part?
+local function insideArea(x, z)
+    for i = 1, #footprints do
+        if pointInFootprint(footprints[i], x, z) then return true end
     end
     return false
 end
 
-local function getCurrentUnitsCount()
-    if not cache.ui.unitsLabel then refreshUICache() end
-    local label = cache.ui.unitsLabel
-    if not label or not (label:IsA("TextLabel") or label:IsA("TextBox")) then return nil end
-
-    local clean = string.gsub(label.Text, "%s+", "")
-    local num = tonumber(string.match(clean, "^(%d+)"))
-    return num or tonumber(clean)
-end
-
-local function resetRoundState()
-    setupCompletedThisRound  = false
-    processedMatchThisRound  = false
-    maxUnitsReachedThisRound = 0
-    hasToggledSpeed          = false
-    hasToggledSkip           = false
-    hasToggledAutoUpgrade    = false
-    skipArmedAt              = nil
-    lastSkipTryAt            = 0
-end
-
--- ==================== MOVEMENT ====================
-local function quickMoveToDestination(targetX, targetY, targetZ)
-    local char = LocalPlayer.Character
-    if not char then return end
-    local humanoid = char:FindFirstChildOfClass("Humanoid")
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if not humanoid or not hrp then return end
-
-    local targetPos = Vector3.new(targetX, targetY, targetZ)
-    local dist = (hrp.Position - targetPos).Magnitude
-
-    if dist < 4 then
-        humanoid:MoveTo(targetPos)
-        return
+-- Generic oriented-rectangle helpers (walls and spawn points share them)
+local function insideRects(list, x, z, margin)
+    for i = 1, #list do
+        local w = list[i]
+        local dx, dz = x - w.cx, z - w.cz
+        if math.abs(dx * w.ax + dz * w.az) <= w.hu + margin and math.abs(dx * w.bx + dz * w.bz) <= w.hv + margin then
+            return true
+        end
     end
-
-    local path = PathfindingService:CreatePath({
-        AgentRadius = 2,
-        AgentHeight = 5,
-        AgentCanJump = true,
-        AgentCanClimb = false,
-        WaypointSpacing = 5
-    })
-
-    local success = pcall(function()
-        path:ComputeAsync(hrp.Position, targetPos)
-    end)
-
-    if success and path.Status == Enum.PathStatus.Success then
-        local waypoints = path:GetWaypoints()
-        local nextWaypoint = waypoints[2] or waypoints[1]
-        if nextWaypoint then
-            if nextWaypoint.Action == Enum.PathWaypointAction.Jump then
-                humanoid.Jump = true
-            end
-            humanoid:MoveTo(nextWaypoint.Position)
-        end
-    else
-        humanoid:MoveTo(targetPos)
-    end
-
-    local rayOrigin = hrp.Position
-    local rayDirection = hrp.CFrame.LookVector * 3.5
-    local rayParams = RaycastParams.new()
-    rayParams.FilterDescendantsInstances = {char}
-    rayParams.FilterType = Enum.RaycastFilterType.Exclude
-
-    local result = Workspace:Raycast(rayOrigin, rayDirection, rayParams)
-    if result and result.Instance and result.Instance.CanCollide then
-        humanoid.Jump = true
-    end
+    return false
 end
 
--- ==================== PERFORMANCE OPTIMIZER ====================
-local function disable3DRendering()
-    pcall(function() RunService:Set3dRenderingEnabled(false) end)
+-- Is this point inside a wall (each wall's rectangle inflated by `margin`)?
+local function insideWall(x, z, margin)
+    return insideRects(walls, x, z, margin)
 end
 
-local function optimizeGPU()
-    pcall(function()
-        Lighting.GlobalShadows = false
-        Lighting.ShadowSoftness = 0
-        for _, effect in ipairs(Lighting:GetChildren()) do
-            if effect:IsA("PostEffect") then
-                effect.Enabled = false
-            end
-        end
-    end)
+-- Is this point within `margin` studs of a spawn point?
+local function insideSpawner(x, z, margin)
+    return #spawners > 0 and insideRects(spawners, x, z, margin)
 end
 
-local function optimizeMemory()
-    local BLANK = "rbxassetid://924320031"
-    pcall(function()
-        for _, asset in ipairs(Workspace:GetDescendants()) do
-            if asset:IsA("Decal") or asset:IsA("Texture") then
-                asset.Texture = BLANK
-            elseif asset:IsA("MeshPart") then
-                asset.RenderFidelity = Enum.RenderFidelity.Performance
-            elseif asset:IsA("SpecialMesh") then
-                asset.TextureId = ""
-            end
-        end
-    end)
+-- Free = on the area and not touching a wall
+local function isFree(x, z)
+    return insideArea(x, z) and not insideWall(x, z, 0)
 end
 
-local function startAntiAfk()
-    task.spawn(function()
-        while antiAfkEnabled do
-            adaptiveWait(15)
-            pcall(function()
-                VirtualUser:CaptureController()
-                VirtualUser:ClickButton2(Vector2.new())
-            end)
-        end
-    end)
+-- Safe test: on the area, at least `margin` from its edge (4 sides), clear of every wall AND >= SPAWNER_MARGIN from every spawn point
+-- The map/walls/spawners never move during a round, so their part of the test is cached on a grid
+-- (this is the hottest function in the script: thousands of calls per frame → big CPU saving at low FPS).
+-- One byte per cell over the map's bounding box (0 = not computed yet, 1 = safe, 2 = unsafe): a few tens of KB
+-- instead of a Lua table with up to 150,000 entries (several MB of "Lua MB" = RAM points).
+local safeGrids, gx0, gz0, gw, gh, gridOk = {}, 0, 0, 0, 0, false
+local function invalidateSafeCache()
+    safeGrids = {}
+    gx0 = math.floor(RECT_MIN_X / SAFE_CELL) - 2
+    gz0 = math.floor(RECT_MIN_Z / SAFE_CELL) - 2
+    gw = math.ceil(RECT_MAX_X / SAFE_CELL) + 2 - gx0
+    gh = math.ceil(RECT_MAX_Z / SAFE_CELL) + 2 - gz0
+    gridOk = buffer ~= nil and gw > 0 and gh > 0 and gw * gh <= 4000000
 end
 
-local function startAutoCleanup()
-    task.spawn(function()
-        while true do
-            adaptiveWait(8)
-            if game.PlaceId ~= LOBBY_PLACE_ID then
-                collectgarbage("collect")
-            end
-        end
-    end)
-end
-
-local function monitorGameState()
-    task.spawn(function()
-        while true do
-            adaptiveWait(0.8)
-            if game.PlaceId ~= LOBBY_PLACE_ID then
-                if not optimizationsApplied then
-                    disable3DRendering()
-                    optimizeGPU()
-                    optimizeMemory()
-                    optimizationsApplied = true
-                end
-            else
-                if optimizationsApplied then
-                    pcall(function() RunService:Set3dRenderingEnabled(true) end)
-                    optimizationsApplied = false
-                    skipWavesToggled = false
-                end
-            end
-        end
-    end)
-end
-
--- ==================== HALLOWEEN UNIT SEQUENCE ====================
--- Axolotl Cave and Castle removed. Sequence is 13 units: indices 0-12.
-local baseRot = {-1, 0, -8.742277657347586e-08, 0, 1, 0, 8.742277657347586e-08, 0, -1}
-
-local halloweenSequence = {
-    [0]  = {Name = "unit_flame_leaf",  UI_Name = "Flame Leaf",  X = 65.63720703125,     Y = 1.25, Z = 338.43832397460938},
-    [1]  = {Name = "unit_flame_leaf",  UI_Name = "Flame Leaf",  X = 65.650665283203125, Y = 1.25, Z = 345.56137084960938},
-    [2]  = {Name = "unit_flame_leaf",  UI_Name = "Flame Leaf",  X = 61.753662109375,    Y = 1.25, Z = 338.13668823242188},
-    [3]  = {Name = "unit_flame_leaf",  UI_Name = "Flame Leaf",  X = 63.500000000000000, Y = 1.25, Z = 342.00000000000000},
-    [4]  = {Name = "unit_beehive",     UI_Name = "Beehive",     X = 65.770477294921875, Y = 1.25, Z = 333.07730102539062},
-    [5]  = {Name = "unit_beehive",     UI_Name = "Beehive",     X = 62.711505889892578, Y = 1.25, Z = 333.27664184570312},
-    [6]  = {Name = "unit_beehive",     UI_Name = "Beehive",     X = 59.5338134765625,   Y = 1.25, Z = 333.21401977539062},
-    [7]  = {Name = "unit_seed_wing",   UI_Name = "Seed Wing",   X = 53.799175262451172, Y = 1.25, Z = 337.37252807617188},
-    [8]  = {Name = "unit_seed_wing",   UI_Name = "Seed Wing",   X = 50.006874084472656, Y = 1.25, Z = 337.523193359375},
-    [9]  = {Name = "unit_seed_wing",   UI_Name = "Seed Wing",   X = 54.097568511962891, Y = 1.25, Z = 334.51446533203125},
-    [10] = {Name = "unit_seed_wing",   UI_Name = "Seed Wing",   X = 50.24432373046875,  Y = 1.25, Z = 334.16812133789062},
-    [11] = {Name = "unit_seed_wing",   UI_Name = "Seed Wing",   X = 46.380119323730469, Y = 1.25, Z = 335.74468994140625},
-    [12] = {Name = "unit_well",        UI_Name = "Well",        X = 57.191558837890625, Y = 1.25, Z = 328.86959838867188},
-}
-
-local placementRandom = Random.new()
-local placeConfig = {
-    CF = nil, Rotation = 180, Valid = true, WasFastPlaced = true, Position = nil
-}
-
-local function getRandomizedConfig(unitData)
-    local xVar = math.abs(unitData.X) * 0.05
-    local zVar = math.abs(unitData.Z) * 0.05
-
-    local fX = unitData.X + placementRandom:NextNumber(-xVar, xVar)
-    local fY = unitData.Y
-    local fZ = unitData.Z + placementRandom:NextNumber(-zVar, zVar)
-
-    placeConfig.CF = CFrame.new(fX, fY, fZ,
-        baseRot[1], baseRot[2], baseRot[3],
-        baseRot[4], baseRot[5], baseRot[6],
-        baseRot[7], baseRot[8], baseRot[9])
-    placeConfig.Position = vector.create(fX, fY, fZ)
-    return placeConfig
-end
-
--- ==================== AUTOSKIP ====================
-local function readAutoSkipState()
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    if not pg then return nil end
-
-    local ok, grad = pcall(function()
-        return pg.GameGuiNoInset.Screen.Top.WaveControls.WaveControls.AutoSkip.UIGradient
-    end)
-    if not ok or not grad then return nil end
-
-    local kps = grad.Color.Keypoints
-    if #kps == 0 then return nil end
-    local c = kps[1].Value
-
-    if math.abs(c.R - 0.45098) < 0.01
-       and math.abs(c.G - 0.901961) < 0.01
-       and c.B < 0.01 then
-        return true
-    end
-    if math.abs(c.R - 1) < 0.01
-       and math.abs(c.G - 0.666667) < 0.01
-       and c.B < 0.01 then
+local function staticSafe(x, z, m)
+    if not (insideArea(x, z) and insideArea(x + m, z) and insideArea(x - m, z)
+        and insideArea(x, z + m) and insideArea(x, z - m)) then
         return false
+    end
+    local extra = math.max(0, m - AREA_MARGIN)
+    if #walls > 0 and insideWall(x, z, WALL_MARGIN + extra) then
+        return false
+    end
+    if #spawners > 0 and insideRects(spawners, x, z, SPAWNER_MARGIN + extra) then
+        return false
+    end
+    return true
+end
+
+local function isInsideSafe(x, z, margin)
+    local m = margin or AREA_MARGIN
+    if leashOn then   -- the leash changes every frame: checked live (it's cheap)
+        local extra = math.max(0, m - AREA_MARGIN)
+        local lx, lz = x - leashCX, z - leashCZ
+        local lim = leashR - extra
+        if lx * lx + lz * lz > lim * lim then return false end
+    end
+    if not gridOk then return staticSafe(x, z, m) end
+    local ix = math.floor(x / SAFE_CELL) - gx0
+    local iz = math.floor(z / SAFE_CELL) - gz0
+    if ix < 0 or iz < 0 or ix >= gw or iz >= gh then return false end   -- outside the map's box
+    local g = safeGrids[m]
+    if not g then
+        g = buffer.create(gw * gh)
+        safeGrids[m] = g
+    end
+    local idx = iz * gw + ix
+    local v = buffer.readu8(g, idx)
+    if v == 0 then
+        v = staticSafe((ix + gx0 + 0.5) * SAFE_CELL, (iz + gz0 + 0.5) * SAFE_CELL, m) and 1 or 2
+        buffer.writeu8(g, idx, v)
+    end
+    return v == 1
+end
+
+-- Distance along a unit direction to the first rectangle (inflated by `margin`), or nil if clear for maxDist.
+-- Walks in 1.5-stud steps; the inflated rectangles are >= 5 studs "thick", so nothing can be stepped over.
+-- If we START inside an inflated rectangle we only count ones entered after leaving it.
+local function rectsHitDist(list, margin, px, pz, dx, dz, maxDist)
+    if #list == 0 then return nil end
+    local inside = insideRects(list, px, pz, margin)
+    local d = math.min(1.5, maxDist)
+    while true do
+        local hit = insideRects(list, px + dx * d, pz + dz * d, margin)
+        if inside then
+            if not hit then inside = false end
+        elseif hit then
+            return d
+        end
+        if d >= maxDist then break end
+        d = math.min(d + 1.5, maxDist)
     end
     return nil
 end
 
-local function tryEnableAutoSkip()
-    refreshUICache()
-    local btn = cache.ui.autoSkipBtn
-    if not btn or not btn.Parent then return false end
-
-    local state = readAutoSkipState()
-    if state == true  then return true  end
-    if state == nil   then return false end
-
-    pcall(firesignal, btn.Activated)
-    task.wait(0.2)
-    return readAutoSkipState() == true
+local function wallHitDist(px, pz, dx, dz, maxDist)
+    return rectsHitDist(walls, WALL_MARGIN, px, pz, dx, dz, maxDist)
 end
 
--- ==================== SUFFIX WALKER (1 -> 100, 0.1s) ====================
-task.spawn(function()
-    while true do
-        if game.PlaceId == LOBBY_PLACE_ID and not cache.remotes.startLobby then
-            refreshRemoteCache()  -- tries lobbySuffixCursor
+local function spawnerHitDist(px, pz, dx, dz, maxDist)
+    return rectsHitDist(spawners, SPAWNER_MARGIN, px, pz, dx, dz, maxDist)
+end
 
-            if not cache.remotes.startLobby then
-                lobbySuffixCursor = lobbySuffixCursor + 1
-                if lobbySuffixCursor > LOBBY_REMOTE_SUFFIX_MAX then
-                    lobbySuffixCursor = LOBBY_REMOTE_SUFFIX_MIN
+-- If a point is inside a (margin-inflated) rectangle, slide it out through the nearest face
+local function pushOutOfRects(list, margin, x, z)
+    for _ = 1, 4 do
+        local moved = false
+        for i = 1, #list do
+            local w = list[i]
+            local dx, dz = x - w.cx, z - w.cz
+            local u = dx * w.ax + dz * w.az
+            local v = dx * w.bx + dz * w.bz
+            local hu, hv = w.hu + margin, w.hv + margin
+            if math.abs(u) < hu and math.abs(v) < hv then
+                local nu, nv = u, v
+                if (hu - math.abs(u)) < (hv - math.abs(v)) then
+                    nu = (u >= 0 and 1 or -1) * (hu + 0.05)
+                else
+                    nv = (v >= 0 and 1 or -1) * (hv + 0.05)
                 end
+                x = w.cx + nu * w.ax + nv * w.bx
+                z = w.cz + nu * w.az + nv * w.bz
+                moved = true
             end
         end
-        task.wait(LOBBY_SUFFIX_REROLL_GAP)  -- 0.1s
+        if not moved then break end
     end
-end)
+    return x, z
+end
 
--- ==================== AUTOMATION LOOPS ====================
+local function nearestOnArea(x, z)
+    local bestX, bestZ, bestD = x, z, math.huge
+    for i = 1, #footprints do
+        local f = footprints[i]
+        local dx, dz = x - f.cx, z - f.cz
+        local u = dx * f.ax + dz * f.az
+        local v = dx * f.bx + dz * f.bz
+        local hu = math.max(f.hu - AREA_MARGIN, 0)
+        local hv = math.max(f.hv - AREA_MARGIN, 0)
+        local cu = math.clamp(u, -hu, hu)
+        local cv = math.clamp(v, -hv, hv)
+        local px = f.cx + cu * f.ax + cv * f.bx
+        local pz = f.cz + cu * f.az + cv * f.bz
+        local d = (px - x) * (px - x) + (pz - z) * (pz - z)
+        if d < bestD then bestD, bestX, bestZ = d, px, pz end
+    end
+    return bestX, bestZ
+end
 
--- UI-BASED JOIN MAP LOGIC (Optimized for speed)
-if autojoinmap then
-    task.spawn(function()
-        local function waitForPathFast(root, pathList)
-            local current = root
-            for _, childName in ipairs(pathList) do
-                if not current then return nil end
-                local success, child = pcall(function() return current:WaitForChild(childName, 2) end)
-                if success and child then
-                    current = child
-                else
-                    return nil
+-- Nearest safe point: inside the area, off its edges, out of every wall AND out of every spawner margin (identity if already safe)
+local function clampToArea(pos)
+    local x, z = pos.X, pos.Z
+    if isInsideSafe(x, z) then return pos end
+    for _ = 1, 4 do
+        x, z = nearestOnArea(x, z)
+        if leashOn then
+            local lx, lz = x - leashCX, z - leashCZ
+            local ld = math.sqrt(lx * lx + lz * lz)
+            local lim = leashR - 0.5
+            if ld > lim then x, z = leashCX + lx / ld * lim, leashCZ + lz / ld * lim end
+        end
+        if #walls > 0 then x, z = pushOutOfRects(walls, WALL_MARGIN, x, z) end
+        if #spawners > 0 then x, z = pushOutOfRects(spawners, SPAWNER_MARGIN, x, z) end
+        if isInsideSafe(x, z) then break end
+    end
+    return Vector3.new(x, pos.Y, z)
+end
+
+-- Steps along a unit direction until the safe area ends (max 120 studs)
+local function rayToArea(px, pz, dx, dz, maxD, step)
+    local d = 0
+    maxD = maxD or 120
+    step = step or 1
+    while d < maxD do
+        local nd = math.min(d + step, maxD)
+        if not isInsideSafe(px + dx * nd, pz + dz * nd) then break end
+        d = nd
+    end
+    return d
+end
+
+-- Defined later (needs the unit list); circle = centroid of your unit slots, shrunk to fit the area
+local rebuildCircle = function() end
+
+local function finalizeArea()
+    invalidateSafeCache()
+    recomputePerimeterConstants()
+    local c = clampToArea(Vector3.new((RECT_MIN_X + RECT_MAX_X) * 0.5, 0, (RECT_MIN_Z + RECT_MAX_Z) * 0.5))
+    areaCenterX, areaCenterZ = c.X, c.Z
+    rebuildCircle()
+end
+
+local function setFootprintsFromRect(minX, maxX, minZ, maxZ)
+    footprints = { {
+        cx = (minX + maxX) * 0.5, cz = (minZ + maxZ) * 0.5,
+        ax = 1, az = 0, bx = 0, bz = 1,
+        hu = (maxX - minX) * 0.5, hv = (maxZ - minZ) * 0.5,
+    } }
+    RECT_MIN_X, RECT_MAX_X, RECT_MIN_Z, RECT_MAX_Z = minX, maxX, minZ, maxZ
+    finalizeArea()
+end
+
+local function rebuildAreaFromParts(parts)
+    local list = {}
+    local minX, maxX, minZ, maxZ = math.huge, -math.huge, math.huge, -math.huge
+    for _, part in ipairs(parts) do
+        local cf = part.CFrame
+        local ax, az = cf.XVector.X, cf.XVector.Z
+        local bx, bz = cf.ZVector.X, cf.ZVector.Z
+        local am = math.sqrt(ax * ax + az * az)
+        local bm = math.sqrt(bx * bx + bz * bz)
+        if am > 0.01 and bm > 0.01 then
+            ax, az, bx, bz = ax / am, az / am, bx / bm, bz / bm
+            local hu, hv = part.Size.X * 0.5, part.Size.Z * 0.5
+            list[#list + 1] = { cx = cf.Position.X, cz = cf.Position.Z, ax = ax, az = az, bx = bx, bz = bz, hu = hu, hv = hv }
+            local extX = math.abs(ax) * hu + math.abs(bx) * hv
+            local extZ = math.abs(az) * hu + math.abs(bz) * hv
+            minX = math.min(minX, cf.Position.X - extX)
+            maxX = math.max(maxX, cf.Position.X + extX)
+            minZ = math.min(minZ, cf.Position.Z - extZ)
+            maxZ = math.max(maxZ, cf.Position.Z + extZ)
+        end
+    end
+    if #list == 0 then return false end
+    footprints = list
+    RECT_MIN_X, RECT_MAX_X, RECT_MIN_Z, RECT_MAX_Z = minX, maxX, minZ, maxZ
+    finalizeArea()
+    return #list
+end
+
+-- Finds  workspace.Contexts[<random id>].<names...>  (prefers the context that owns the enemy folder)
+local function findInContext(...)
+    local contexts = workspace:FindFirstChild("Contexts")
+    if not contexts then return nil end
+    local names = { ... }
+    local found
+    for _, ctx in ipairs(contexts:GetChildren()) do
+        local node = ctx
+        for i = 1, #names do
+            node = node and node:FindFirstChild(names[i])
+        end
+        if node then
+            if entitiesFolder and ctx:IsAncestorOf(entitiesFolder) then return node end
+            found = node
+        end
+    end
+    return found
+end
+
+local function findPlaceableFolder()
+    return findInContext("Map", "Placeable")
+end
+
+local placeableFolder  = nil
+local lastPartCount    = -1
+local usingDefaultArea = true
+local lastAreaSearch   = -math.huge
+
+-- Walls: every collidable BasePart in Map.ActiveModule.Walls becomes an obstacle rectangle
+local wallsFolder, lastWallCount = nil, -1
+
+local function updateWalls(force)
+    if not WALLS_ENABLED then return end
+    local folder = findInContext("Map", "ActiveModule", "Walls")
+    if not folder then
+        if wallsFolder and not wallsFolder.Parent then   -- old game's walls are gone
+            wallsFolder, lastWallCount, walls = nil, -1, {}
+            invalidateSafeCache()
+            rebuildCircle()
+        end
+        return
+    end
+
+    local descendants = folder:GetDescendants()
+    if force or folder ~= wallsFolder or #descendants ~= lastWallCount then
+        local list = {}
+        for _, d in ipairs(descendants) do
+            if d:IsA("BasePart") and d.CanCollide then
+                local cf = d.CFrame
+                local ax, az = cf.XVector.X, cf.XVector.Z
+                local bx, bz = cf.ZVector.X, cf.ZVector.Z
+                local am = math.sqrt(ax * ax + az * az)
+                local bm = math.sqrt(bx * bx + bz * bz)
+                if am > 0.01 and bm > 0.01 then
+                    list[#list + 1] = {
+                        cx = cf.Position.X, cz = cf.Position.Z,
+                        ax = ax / am, az = az / am, bx = bx / bm, bz = bz / bm,
+                        hu = d.Size.X * 0.5, hv = d.Size.Z * 0.5,
+                    }
                 end
             end
-            return current
         end
-
-        local function teleportTo(pos)
-            local char = LocalPlayer.Character
-            local hrp = char and char:FindFirstChild("HumanoidRootPart")
-            if hrp then
-                hrp.CFrame = CFrame.new(pos)
-            end
-        end
-
-        -- Check if we are near the pad AND if we are the ONLY player there
-        local function isAloneOnPad()
-            local char = LocalPlayer.Character
-            local hrp = char and char:FindFirstChild("HumanoidRootPart")
-            if not hrp then return false end
-
-            -- Must be within 10 studs of the pad first
-            if (hrp.Position - JOIN_PAD_POS).Magnitude > 10 then
-                return false
-            end
-
-            -- Check for other players within 5 studs of the pad
-            local params = OverlapParams.new()
-            params.FilterType = Enum.RaycastFilterType.Exclude
-            params.FilterDescendantsInstances = {char}
-
-            local parts = workspace:GetPartBoundsInRadius(JOIN_PAD_POS, 5, params)
-            for _, part in ipairs(parts) do
-                local model = part:FindFirstAncestorOfClass("Model")
-                if model then
-                    local player = Players:GetPlayerFromCharacter(model)
-                    if player and player ~= LocalPlayer then
-                        return false -- Another player is here
-                    end
-                end
-            end
-
-            return true -- No other players found within 5 studs
-        end
-
-        while autojoinmap do
-            if game.PlaceId == LOBBY_PLACE_ID then
-
-                -- 1. Teleport to Join Pad
-                teleportTo(JOIN_PAD_POS)
-                print("📍 Teleported to Join Pad.")
-
-                -- Wait just a brief moment for character to settle
-                task.wait(1.5)
-
-                -- 2. Check if we are near the pad AND alone
-                if game.PlaceId == LOBBY_PLACE_ID and isAloneOnPad() then
-                    print("🖱️ Alone on pad. Firing clicks instantly...")
-
-                    -- Click Insane Difficulty
-                    local difInsane = waitForPathFast(LocalPlayer, {
-                        "PlayerGui", "GameGui", "Screen", "Middle",
-                        "MapPickerLobby", "Items", "Frame", "Info", "Difficulty", "dif_easy"
-                    })
-                    if difInsane then
-                        pcall(function() firesignal(difInsane.MouseButton1Click) end)
-                        print("✅ Fired: Difficulty (easy)")
-                    end
-
-                    task.wait(0.3)
-
-                    -- Click Accept
-                    local acceptBtn = waitForPathFast(LocalPlayer, {
-                        "PlayerGui", "GameGui", "Screen", "Middle",
-                        "MapPickerLobby", "Items", "Frame", "Info", "Accept"
-                    })
-                    if acceptBtn then
-                        pcall(function() firesignal(acceptBtn.MouseButton1Click) end)
-                        print("✅ Fired: Accept")
-                    end
-
-                    task.wait(0.3)
-
-                    -- Click Start Now
-                    local startNowBtn = waitForPathFast(LocalPlayer, {
-                        "PlayerGui", "GameGui", "Screen", "Bottom",
-                        "Lobby", "Frame", "Buttons", "StartNow"
-                    })
-                    if startNowBtn then
-                        pcall(function() firesignal(startNowBtn.MouseButton1Click) end)
-                        print("✅ Fired: Start Now")
-                    end
-
-                    -- Wait to see if we teleported
-                    task.wait(1.5)
-
-                    -- Failsafe bounce if still in lobby
-                    if game.PlaceId == LOBBY_PLACE_ID then
-                        print("⚠️ Still in lobby! Bouncing to failsafe position...")
-                        teleportTo(BOUNCE_POS)
-                        task.wait(0.5)
-                        teleportTo(JOIN_PAD_POS)
-                    end
-                else
-                    print("❌ Another player is near the pad or we are not close enough. Bouncing...")
-                    teleportTo(BOUNCE_POS)
-                    task.wait(0.5)
-                    teleportTo(JOIN_PAD_POS)
-                    task.wait(1)
-                end
-            else
-                task.wait(1) -- In game, just idle
-            end
-        end
-    end)
+        walls, wallsFolder, lastWallCount = list, folder, #descendants
+        invalidateSafeCache()
+        print(string.format("[Walls] %d collidable wall parts found — routes now avoid them", #list))
+        rebuildCircle()   -- the circle must not cut through a wall
+    end
 end
 
--- AUTO DIFFICULTY LOGIC (Checks every 2 seconds for the UI button)
-if autodifficulty then
-    task.spawn(function()
-        while autodifficulty do
-            local success, button = pcall(function()
-                return LocalPlayer.PlayerGui.GameGui.Screen.Middle.DifficultyVote.Items.Frame.Items.Items.dif_easy
-            end)
+-- Spawners: every child of Map.ActiveModule.Spawners (BasePart, Model or marker) becomes a keep-out rectangle.
+-- CanCollide is irrelevant here: a spawn point is dangerous whether or not it is solid.
+local spawnersFolder, lastSpawnerCount = nil, -1
 
-            if success and button then
-                pcall(function()
-                    firesignal(button.MouseButton1Click)
-                    print("✅ Fired: Difficulty (Easy) UI button")
-                end)
-            end
-
-            task.wait(2)
-        end
-    end)
+local function rectFromCFrame(cf, sizeX, sizeZ)
+    local ax, az = cf.XVector.X, cf.XVector.Z
+    local bx, bz = cf.ZVector.X, cf.ZVector.Z
+    local am = math.sqrt(ax * ax + az * az)
+    local bm = math.sqrt(bx * bx + bz * bz)
+    if am < 0.01 or bm < 0.01 then return nil end
+    return {
+        cx = cf.Position.X, cz = cf.Position.Z,
+        ax = ax / am, az = az / am, bx = bx / bm, bz = bz / bm,
+        hu = math.max(sizeX * 0.5, 0.5), hv = math.max(sizeZ * 0.5, 0.5),
+    }
 end
 
-if autospeedchange then
-    task.spawn(function()
-        while autospeedchange do
-            if game.PlaceId ~= LOBBY_PLACE_ID and not hasToggledSpeed then
-                if not cache.remotes.changeTickSpeed then refreshRemoteCache() end
-                if cache.remotes.changeTickSpeed then
-                    local ok = pcall(function()
-                        cache.remotes.changeTickSpeed:FireServer(3)
-                    end)
-                    if ok then
-                        hasToggledSpeed = true
-                        task.spawn(function()
-                            adaptiveWait(0.5)
-                            for _ = 1, 10 do
-                                if tryEnableAutoSkip() then
-                                    if not hasToggledSkip then
-                                        hasToggledSkip = true
-                                        hasEverToggledSkipThisSession = true
-                                        print("[AutoSkip] On (after speed change)")
-                                    end
-                                    return
-                                end
-                                adaptiveWait(0.4)
-                            end
-                        end)
-                    end
-                end
-            end
-            adaptiveWait(0.5)
-        end
-    end)
-end
-
-if autoskipwaves then
-    task.spawn(function()
-        while autoskipwaves do
-            if game.PlaceId ~= LOBBY_PLACE_ID then
-                skipArmedAt = skipArmedAt or os.clock()
-
-                if (os.clock() - skipArmedAt) >= SKIP_ARM_DELAY
-                   and (os.clock() - lastSkipTryAt) >= SKIP_RETRY_GAP then
-                    lastSkipTryAt = os.clock()
-
-                    local ok = tryEnableAutoSkip()
-                    if ok and not hasToggledSkip then
-                        hasToggledSkip = true
-                        hasEverToggledSkipThisSession = true
-                        print("[AutoSkip] On")
-                    elseif not ok then
-                        cache.ui.autoSkipBtn = nil
-                    end
-                end
-            else
-                skipArmedAt    = nil
-                lastSkipTryAt  = 0
-                hasToggledSkip = false
-            end
-            adaptiveWait(0.5)
-        end
-    end)
-end
-
-if autoCloseUnitViewer then
-    task.spawn(function()
-        while autoCloseUnitViewer do
-            if game.PlaceId ~= LOBBY_PLACE_ID then
-                if not cache.ui.unitViewerClose then refreshUICache() end
-                if cache.ui.unitViewerClose then
-                    clickButton(cache.ui.unitViewerClose)
-                end
-            end
-            adaptiveWait(1.5)
-        end
-    end)
-end
-
-local function initiateAggressiveRestart()
-    if isSpammingRestart then return end
-    isSpammingRestart = true
-    isTeleporting = true
-
-    task.spawn(function()
-        while isSpammingRestart and game.PlaceId ~= LOBBY_PLACE_ID do
-            if not cache.ui.againBtn then refreshUICache() end
-            if cache.ui.againBtn then
-                clickButton(cache.ui.againBtn)
-            end
-            if getCurrentUnitsCount() == 0 then
-                isSpammingRestart = false
-                break
-            end
-            adaptiveWait(0.08)
-        end
-
-        isTeleporting = false
-        resetRoundState()
-        cache.ui.againBtn = nil
-    end)
-end
-
-if autorestart then
-    task.spawn(function()
-        while autorestart do
-            pcall(function()
-                if not isSpammingRestart then
-                    if not cache.ui.againBtn then refreshUICache() end
-                    local againBtn = cache.ui.againBtn
-                    if againBtn and againBtn:FindFirstChild("GamepadButton") then
-                        if not processedMatchThisRound then
-                            processedMatchThisRound = true
-                            totalMatchesFinished = totalMatchesFinished + 1
-                            updateMatchCounterUI()
-                            print("🏆 Match finished! Total: " .. totalMatchesFinished)
-                        end
-                        initiateAggressiveRestart()
-                    end
-                end
-            end)
-            adaptiveWait(0.15)
-        end
-    end)
-end
-
-if autowindojo then
-    task.spawn(function()
-        while autowindojo do
-            if game.PlaceId ~= LOBBY_PLACE_ID and not isSpammingRestart then
-                pcall(function()
-                    local currentUnits = getCurrentUnitsCount()
-                    if not currentUnits then return end
-
-                    -- 13 units only: Axolotl Cave and Castle are not in the sequence.
-                    local targetUnitCount = 13
-
-                    if currentUnits > maxUnitsReachedThisRound then
-                        maxUnitsReachedThisRound = currentUnits
-                    end
-
-                    if maxUnitsReachedThisRound >= targetUnitCount and currentUnits < maxUnitsReachedThisRound then
-                        if not processedMatchThisRound then
-                            processedMatchThisRound = true
-                            totalMatchesFinished = totalMatchesFinished + 1
-                            updateMatchCounterUI()
-                            print("🏆 Match finished (Units Cleared)!")
-                        end
-                        initiateAggressiveRestart()
-                        return
-                    end
-
-                    if currentUnits >= targetUnitCount then
-                        setupCompletedThisRound = true
-
-                        -- Toggle AutoUpgradeAll exactly once per round.
-                        if not hasToggledAutoUpgrade then
-                            if not cache.ui.autoUpgradeAllBtn then refreshUICache() end
-                            local btn = cache.ui.autoUpgradeAllBtn
-                            if btn and btn.Parent then
-                                if clickButton(btn) then
-                                    hasToggledAutoUpgrade = true
-                                    print("[AutoUpgrade] AutoUpgradeAll toggled ON (13 units placed)")
-                                end
-                            end
-                        end
-                        return
-                    end
-
-                    local targetUnit = halloweenSequence[currentUnits]
-                    if targetUnit then
-                        quickMoveToDestination(targetUnit.X, targetUnit.Y + 2, targetUnit.Z)
-                        adaptiveWait(0.06)
-
-                        if not cache.ui.hotbarItems then refreshUICache() end
-                        if cache.ui.hotbarItems then
-                            local card = cache.ui.hotbarItems:FindFirstChild(targetUnit.Name)
-                                     or cache.ui.hotbarItems:FindFirstChild(targetUnit.UI_Name)
-                            if card then
-                                clickButton(card)
-                                adaptiveWait(0.02)
-                            end
-                        end
-
-                        if not cache.remotes.placeUnit then refreshRemoteCache() end
-                        if cache.remotes.placeUnit then
-                            -- Inner pcall so placement failures are visible (outer pcall swallows them otherwise).
-                            local placedOk, cfgOrErr = pcall(function()
-                                local cfg = getRandomizedConfig(targetUnit)
-                                cache.remotes.placeUnit:InvokeServer(targetUnit.Name, cfg)
-                                return cfg
-                            end)
-
-                            if placedOk then
-                                local p = cfgOrErr and cfgOrErr.Position or placeConfig.Position
-                                print(string.format(
-                                    "[Unit %d/%d] Placed %s at (%.2f, %.2f, %.2f)",
-                                    currentUnits + 1, targetUnitCount,
-                                    targetUnit.UI_Name,
-                                    p and p.X or targetUnit.X,
-                                    p and p.Y or targetUnit.Y,
-                                    p and p.Z or targetUnit.Z
-                                ))
-                            else
-                                warn(string.format(
-                                    "[Unit %d/%d] FAILED to place %s — error: %s",
-                                    currentUnits + 1, targetUnitCount,
-                                    targetUnit.UI_Name, tostring(cfgOrErr)
-                                ))
-                            end
-                        else
-                            warn(string.format(
-                                "[Unit %d/%d] SKIPPED %s — placeUnit remote missing",
-                                currentUnits + 1, targetUnitCount, targetUnit.UI_Name
-                            ))
-                        end
-                        adaptiveWait(0.12)
-                    end
-                end)
-            end
-            adaptiveWait(0.18)
-        end
-    end)
-end
-
-if autoseedstracker then
-    task.spawn(function()
-        local leaderstats = LocalPlayer:WaitForChild("leaderstats", 10)
-        local seedsValue  = leaderstats and leaderstats:WaitForChild("Seeds", 10)
-
-        local pg = LocalPlayer:WaitForChild("PlayerGui")
-        local old = pg:FindFirstChild("SeedsTrackerGui")
-        if old then old:Destroy() end
-
-        local Gui = Instance.new("ScreenGui")
-        Gui.Name = "SeedsTrackerGui"
-        Gui.ResetOnSpawn = false
-        Gui.Parent = pg
-
-        local Frame = Instance.new("Frame")
-        Frame.Size = UDim2.new(0.5, 0, 0.55, 0)
-        Frame.Position = UDim2.new(0.25, 0, 0.225, 0)
-        Frame.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
-        Frame.BackgroundTransparency = 0.8
-        Frame.Parent = Gui
-        Instance.new("UICorner", Frame).CornerRadius = UDim.new(0, 12)
-
-        local Label = Instance.new("TextLabel")
-        Label.Size = UDim2.new(0.9, 0, 0.35, 0)
-        Label.Position = UDim2.new(0.05, 0, 0.05, 0)
-        Label.BackgroundTransparency = 1
-        Label.TextColor3 = Color3.fromRGB(100, 230, 120)
-        Label.Font = Enum.Font.GothamBlack
-        Label.TextScaled = true
-        Label.Parent = Frame
-
-        matchesFinishedLabel = Instance.new("TextLabel")
-        matchesFinishedLabel.Size = UDim2.new(0.9, 0, 0.25, 0)
-        matchesFinishedLabel.Position = UDim2.new(0.05, 0, 0.40, 0)
-        matchesFinishedLabel.BackgroundTransparency = 1
-        matchesFinishedLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-        matchesFinishedLabel.Font = Enum.Font.GothamBold
-        matchesFinishedLabel.TextScaled = true
-        matchesFinishedLabel.Parent = Frame
-
-        currentMapLabel = Instance.new("TextLabel")
-        currentMapLabel.Size = UDim2.new(0.9, 0, 0.25, 0)
-        currentMapLabel.Position = UDim2.new(0.05, 0, 0.68, 0)
-        currentMapLabel.BackgroundTransparency = 1
-        currentMapLabel.TextColor3 = Color3.fromRGB(255, 120, 80)
-        currentMapLabel.Font = Enum.Font.GothamBold
-        currentMapLabel.TextScaled = true
-        currentMapLabel.Text = "Map: Lobby"
-        currentMapLabel.Parent = Frame
-
-        updateMatchCounterUI()
-
-        local function update(v)
-            Label.Text = v and (tostring(v) .. " 🌱") or "0 🌱"
-        end
-
-        if seedsValue then
-            update(seedsValue.Value)
-            seedsValue.Changed:Connect(update)
-        else
-            Label.Text = "Seeds Data Missing"
-            Label.TextColor3 = Color3.fromRGB(240, 100, 100)
-        end
-
-        task.spawn(function()
-            while true do
-                if currentMapLabel then
-                    currentMapLabel.Text = (game.PlaceId == LOBBY_PLACE_ID) and "Map: Lobby" or "Map: Halloween 🎃"
-                end
-                adaptiveWait(1)
-            end
-        end)
-    end)
-end
-
--- ==================== GRAPHICS (LOBBY ONLY) ====================
--- Only touch graphics while in the lobby. If the character has already
--- joined a game (PlaceId ~= LOBBY_PLACE_ID), skip the change entirely.
-if autolowgraphics then
-    task.spawn(function()
-        if game.PlaceId ~= LOBBY_PLACE_ID then
-            print("[Graphics] Already in-game — skipping graphics change.")
+local function addSpawnerNode(list, node, stats)
+    if node:IsA("BasePart") then
+        if node.Size.X > SPAWNER_MAX_SIZE or node.Size.Z > SPAWNER_MAX_SIZE then
+            stats.skipped = stats.skipped + 1
             return
         end
-
-        if not cache.remotes.changeSetting then refreshRemoteCache() end
-        if cache.remotes.changeSetting then
-            local ok, err = pcall(function()
-                cache.remotes.changeSetting:InvokeServer("st_graphics", 2)
-            end)
-            if ok then
-                print("[Graphics] Set st_graphics -> 2 (medium) in lobby.")
-            else
-                warn("[Graphics] Failed to change graphics: " .. tostring(err))
-            end
+        local r = rectFromCFrame(node.CFrame, node.Size.X, node.Size.Z)
+        if r then list[#list + 1] = r end
+    elseif node:IsA("Model") then
+        local ok, cf, size = pcall(function() return node:GetBoundingBox() end)
+        if ok and cf and size and size.X <= SPAWNER_MAX_SIZE and size.Z <= SPAWNER_MAX_SIZE then
+            local r = rectFromCFrame(cf, size.X, size.Z)
+            if r then list[#list + 1] = r end
+        elseif ok and cf and size then
+            for _, ch in ipairs(node:GetChildren()) do addSpawnerNode(list, ch, stats) end   -- huge model: use its pieces
         else
-            warn("[Graphics] changeSetting remote not available.")
+            local okp, pcf = pcall(function() return node:GetPivot() end)
+            if okp and pcf then
+                local r = rectFromCFrame(pcf, 2, 2)
+                if r then list[#list + 1] = r end
+            end
         end
-    end)
+    elseif node:IsA("Attachment") then
+        local p = node.WorldPosition
+        list[#list + 1] = { cx = p.X, cz = p.Z, ax = 1, az = 0, bx = 0, bz = 1, hu = 1, hv = 1 }
+    elseif node:IsA("Vector3Value") then
+        local p = node.Value
+        list[#list + 1] = { cx = p.X, cz = p.Z, ax = 1, az = 0, bx = 0, bz = 1, hu = 1, hv = 1 }
+    elseif node:IsA("CFrameValue") then
+        local p = node.Value.Position
+        list[#list + 1] = { cx = p.X, cz = p.Z, ax = 1, az = 0, bx = 0, bz = 1, hu = 1, hv = 1 }
+    else
+        for _, ch in ipairs(node:GetChildren()) do addSpawnerNode(list, ch, stats) end     -- Folder etc.
+    end
 end
 
+local function updateSpawners(force)
+    if not SPAWNERS_ENABLED then return end
+    local folder = findInContext("Map", "ActiveModule", "Spawners")
+    if not folder then
+        if spawnersFolder and not spawnersFolder.Parent then   -- old game's spawners are gone
+            spawnersFolder, lastSpawnerCount, spawners = nil, -1, {}
+            invalidateSafeCache()
+            rebuildCircle()
+        end
+        return
+    end
+
+    local count = #folder:GetDescendants()
+    if force or folder ~= spawnersFolder or count ~= lastSpawnerCount then
+        local list, stats = {}, { skipped = 0 }
+        for _, child in ipairs(folder:GetChildren()) do
+            addSpawnerNode(list, child, stats)
+        end
+        spawners, spawnersFolder, lastSpawnerCount = list, folder, count
+        invalidateSafeCache()
+        print(string.format("[Spawners] %d spawn points found — keeping %d studs away%s", #list, SPAWNER_MARGIN,
+            stats.skipped > 0 and string.format(" (%d oversized parts ignored)", stats.skipped) or ""))
+        rebuildCircle()   -- the circle must not pass through a spawn point
+    end
+end
+
+-- One scan pass (area + walls + spawners). Only used until the map is locked below.
+local function scanMapPass(force)
+    if shouldStop() then return end
+    updateWalls(force)
+    updateSpawners(force)
+
+    if MANUAL_BOUNDS then
+        if force or usingDefaultArea then
+            usingDefaultArea = false
+            setFootprintsFromRect(MANUAL_BOUNDS.minX, MANUAL_BOUNDS.maxX, MANUAL_BOUNDS.minZ, MANUAL_BOUNDS.maxZ)
+        end
+        return
+    end
+
+    local placeable = findPlaceableFolder()
+    if not placeable then return end
+
+    local childCount = #placeable:GetChildren()
+    if force or placeable ~= placeableFolder or childCount ~= lastPartCount or usingDefaultArea then
+        local parts = {}
+        for _, d in ipairs(placeable:GetDescendants()) do
+            if d:IsA("BasePart") then parts[#parts + 1] = d end
+        end
+        if #parts > 0 then
+            local built = rebuildAreaFromParts(parts)
+            if built then
+                placeableFolder, lastPartCount, usingDefaultArea = placeable, childCount, false
+                print(string.format("[Area] %d Placeable parts → X [%.1f, %.1f] | Z [%.1f, %.1f]",
+                    built, RECT_MIN_X, RECT_MAX_X, RECT_MIN_Z, RECT_MAX_Z))
+            end
+        end
+    end
+end
+
+-- ===== SCAN ONCE, REMEMBER FOREVER =====
+-- The map never changes, so walls / spawners / play area are read once and kept in memory.
+-- Before locking, the scan waits until two passes in a row see the same part counts (parts that stream in
+-- late are not missed). After that nothing is ever scanned again: no GetDescendants, no folder lookups,
+-- and the remembered shapes stay valid even when a restart rebuilds the map under a new random id.
+local mapScanned, mapScanStart, lastScanSig = false, nil, nil
+
+local function detectWalkablePlatformBounds(force)
+    if mapScanned or shouldStop() then return end
+    scanMapPass(force)
+
+    local haveArea     = MANUAL_BOUNDS ~= nil or not usingDefaultArea
+    local haveWalls    = (not WALLS_ENABLED) or wallsFolder ~= nil
+    local haveSpawners = (not SPAWNERS_ENABLED) or spawnersFolder ~= nil
+    if not haveArea then return end                          -- map not loaded yet: try again next second
+
+    mapScanStart = mapScanStart or os.clock()
+    local sig = string.format("%d/%d/%d", lastPartCount, lastWallCount, lastSpawnerCount)
+    local stable = (sig == lastScanSig)
+    lastScanSig = sig
+
+    local complete = haveWalls and haveSpawners
+    if (complete and stable) or (os.clock() - mapScanStart) > MAP_SCAN_TIMEOUT then
+        mapScanned = true
+        print(string.format("[Map] scanned once and locked: %d area parts, %d walls, %d spawners%s",
+            #footprints, #walls, #spawners,
+            complete and "" or " (some folders never appeared — using what was found)"))
+    end
+end
+
+-- After a restart: unlock and scan once more (the steering loop keeps retrying each second until it locks again).
+-- The old shapes stay in use until the new scan replaces them, so steering never runs blind.
+local function rescanMap()
+    if shouldStop() then return end
+    mapScanned, mapScanStart, lastScanSig = false, nil, nil
+    print("[Map] new game — scanning the map again")
+    detectWalkablePlatformBounds(true)
+end
+
+-- Start with the default rectangle so steering works before the Placeable parts are found
+setFootprintsFromRect(DEFAULT_MIN_X, DEFAULT_MAX_X, DEFAULT_MIN_Z, DEFAULT_MAX_Z)
+
+local function getInwardVectorFromPos(posX, posZ)
+    local cx = USE_CIRCLE_PATH and circleCX or areaCenterX
+    local cz = USE_CIRCLE_PATH and circleCZ or areaCenterZ
+    local dx, dz = cx - posX, cz - posZ
+    local mag = math.sqrt(dx * dx + dz * dz)
+    if mag < 0.01 then return Vector3.new(1, 0, 0) end
+    return Vector3.new(dx / mag, 0, dz / mag)
+end
+
+-- Lap path: a circle around your units (arc length s), or the bounding-box perimeter if USE_CIRCLE_PATH = false
+local function sToPoint(s)
+    if USE_CIRCLE_PATH then
+        local a = s / circleR
+        return Vector3.new(circleCX + math.cos(a) * circleR, 0, circleCZ + math.sin(a) * circleR)
+    end
+    s = s % PERIM
+    if s < W then
+        return Vector3.new(RECT_MIN_X + s, 0, RECT_MIN_Z)
+    elseif s < W + H then
+        return Vector3.new(RECT_MAX_X, 0, RECT_MIN_Z + (s - W))
+    elseif s < 2 * W + H then
+        return Vector3.new(RECT_MAX_X - (s - W - H), 0, RECT_MAX_Z)
+    else
+        return Vector3.new(RECT_MIN_X, 0, RECT_MAX_Z - (s - 2 * W - H))
+    end
+end
+
+local function posToS(pos)
+    if USE_CIRCLE_PATH then
+        return math.atan2(pos.Z - circleCZ, pos.X - circleCX) * circleR
+    end
+    local bestS, bestDist = 0, math.huge
+    local cx = math.clamp(pos.X, RECT_MIN_X, RECT_MAX_X)
+    local cz = math.clamp(pos.Z, RECT_MIN_Z, RECT_MAX_Z)
+    local d
+
+    d = (Vector3.new(cx, pos.Y, RECT_MIN_Z) - pos).Magnitude
+    if d < bestDist then bestDist = d; bestS = cx - RECT_MIN_X end
+
+    d = (Vector3.new(RECT_MAX_X, pos.Y, cz) - pos).Magnitude
+    if d < bestDist then bestDist = d; bestS = W + (cz - RECT_MIN_Z) end
+
+    d = (Vector3.new(cx, pos.Y, RECT_MAX_Z) - pos).Magnitude
+    if d < bestDist then bestDist = d; bestS = W + H + (RECT_MAX_X - cx) end
+
+    d = (Vector3.new(RECT_MIN_X, pos.Y, cz) - pos).Magnitude
+    if d < bestDist then bestDist = d; bestS = 2 * W + H + (RECT_MAX_Z - cz) end
+
+    return bestS
+end
+
+-- Lap heading = tangent of the lap path at the nearest point (stays correct even deep inside the area)
+local function getForwardTangent(pos)
+    local s = posToS(pos)
+    local p0 = sToPoint(s + 4 * perimeterDir)
+    local p1 = sToPoint(s + 8 * perimeterDir)
+    local dx, dz = p1.X - p0.X, p1.Z - p0.Z
+    local m = math.sqrt(dx * dx + dz * dz)
+    if m < 0.01 then return fwdX, fwdZ end
+    return dx / m, dz / m
+end
+
+-- ==================== PRECOMPUTED STEERING DIRECTIONS ====================
+-- Rebuilt every decision: the few scored directions turn with you instead of being fixed compass rays
+local CANDIDATE_DIRS = {}
+local ESCAPE_DIRS    = {}
+local function rotateDirs(out, angles, cx, cz)
+    for i = 1, #angles do
+        local a = math.rad(angles[i])
+        local c, sn = math.cos(a), math.sin(a)
+        out[i] = Vector3.new(cx * c - cz * sn, 0, cx * sn + cz * c)
+    end
+end
+rotateDirs(CANDIDATE_DIRS, DIR_ANGLES, 1, 0)
+
+-- ==================== STOP BUTTON UI ====================
+do
+    local pg = LocalPlayer:WaitForChild("PlayerGui")
+    local oldBtn = pg:FindFirstChild("GTD_StopButton")
+    if oldBtn then oldBtn:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "GTD_StopButton"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = pg
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 110, 0, 36)
+    btn.Position = UDim2.new(0, 10, 0, 10)
+    btn.BackgroundColor3 = Color3.fromRGB(180, 30, 30)
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 14
+    btn.Text = "⛔ STOP ALL"
+    btn.BorderSizePixel = 0
+    btn.ZIndex = 10
+    btn.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 6)
+    corner.Parent = btn
+
+    btn.Activated:Connect(_G.GTD_STOP_ALL)   -- Activated covers mouse + touch
+end
+
+-- ==================== UNIT DATA (compact) ====================
+-- { name, x, y, z, attempt, fastPlaced } — all units use rotation 180
+local UNIT_ROWS = {
+    { "unit_beehive",    -11.102824211120605,  0,                      -0.23528099060058594,  3, false },
+    { "unit_frozen_spike",    -12.38786506652832,   0,                      -4.7821922302246094,   4, false },
+    { "unit_frozen_spike",    -14.632358551025391,  0,                       0.88331222534179688,  5, false },
+    { "unit_toxic_altar",     -16.732412338256836, -1.9073486328125e-06,     1.5572376251220703,   7, false },
+    { "unit_poison_plant",     -3.7300019264221191, 0,                      -4.16448974609375,     8, false },
+    { "unit_frozen_spike",      -5.3444294929504395, 0,                      -7.8131580352783203,   9, false },
+    { "unit_beehive",      -6.0831313133239746, 0,                     -10.096765518188477,   10, false },
+    { "unit_beehive",      -6.9691953659057617, 1.9073486328125e-06,   -12.686145782470703,   11, false },
+    { "unit_toxic_altar",-15.818174362182617,  1.9073486328125e-06,   -12.904155731201172,   12, false },
+    { "unit_toxic_altar",-19.912860870361328,  0,                      -8.5994453430175781,   13, false },
+    { "unit_life_crystal",      -19.658742904663086,  0,                       1.8200492858886719,   14, false },
+    { "unit_volcanic_eyeball",      -17.313716888427734,  0,                       8.4901046752929688,   15, false },
+    { "unit_life_crystal",     -7.079160213470459,  1.9073486328125e-06,     5.9141883850097656,   16, false },
+    { "unit_volcanic_eyeball",     -3.0913662910461426, 0,                       0.91272735595703125,  17, false },
+    { "unit_frozen_spike",    -15.043218612670898,  1.9073486328125e-06,    -1.5211772918701172,    6, false },
+}
+
+local BASE_ROT = { -1, 0, -8.742277657347586e-08, 0, 1, 0, 8.742277657347586e-08, 0, -1 }
+local placementRandom = Random.new()
+
+local function buildUnitParams(baseX, baseY, baseZ, attempt, fastPlaced, randomize)
+    local fX, fY, fZ = baseX, baseY, baseZ
+    if randomize then
+        local xVar = math.abs(baseX) * PLACE_RANDOM_PCT
+        local zVar = math.abs(baseZ) * PLACE_RANDOM_PCT
+        fX = baseX + placementRandom:NextNumber(-xVar, xVar)
+        fZ = baseZ + placementRandom:NextNumber(-zVar, zVar)
+    end
+
+    return {
+        CF = CFrame.new(fX, fY, fZ,
+            BASE_ROT[1], BASE_ROT[2], BASE_ROT[3],
+            BASE_ROT[4], BASE_ROT[5], BASE_ROT[6],
+            BASE_ROT[7], BASE_ROT[8], BASE_ROT[9]),
+        WasFastPlaced = fastPlaced,
+        Position = vecCreate(fX, fY, fZ),
+        Attempt = attempt,
+        Rotation = 180,
+        Valid = true,
+    }
+end
+
+local unitSequence = {}
+local expectedPerType = {}
+for i, r in ipairs(UNIT_ROWS) do
+    unitSequence[i] = {
+        Name = r[1], BaseX = r[2], BaseY = r[3], BaseZ = r[4],
+        Attempt = r[5], FastPlaced = r[6],
+        -- a randomized unit can sit up to 10% of X/Z away from its slot: widen this slot's match radius to cover it
+        MatchR = MATCH_RADIUS + math.sqrt((PLACE_RANDOM_PCT * r[2]) ^ 2 + (PLACE_RANDOM_PCT * r[4]) ^ 2),
+    }
+    expectedPerType[r[1]] = (expectedPerType[r[1]] or 0) + 1
+end
+local SEQ_LEN = #unitSequence
+
+-- Circle centre = centroid of your unit slots (pulled inside the area); radius shrinks until the whole circle fits
+rebuildCircle = function()
+    if ROAM_MODE then
+        local ux, uz = 0, 0
+        for i = 1, #UNIT_ROWS do
+            ux = ux + UNIT_ROWS[i][2]
+            uz = uz + UNIT_ROWS[i][4]
+        end
+        leashOn = false
+        local lc = clampToArea(Vector3.new(ux / #UNIT_ROWS, 0, uz / #UNIT_ROWS))
+        leashCX, leashCZ, leashOn = lc.X, lc.Z, true
+        print(string.format("[Leash] staying within %d studs of (%.1f, %.1f)", LEASH_RADIUS, leashCX, leashCZ))
+    end
+    if not USE_CIRCLE_PATH then
+        pathLook = LOOKAHEAD
+        return
+    end
+    local sx, sz = 0, 0
+    for i = 1, #UNIT_ROWS do
+        sx = sx + UNIT_ROWS[i][2]
+        sz = sz + UNIT_ROWS[i][4]
+    end
+    local c = clampToArea(Vector3.new(sx / #UNIT_ROWS, 0, sz / #UNIT_ROWS))
+    local baseX, baseZ = c.X, c.Z
+
+    -- Largest radius (<= CIRCLE_RADIUS) whose WHOLE circle is clear of edges and walls.
+    -- 96 samples = ~2.3 studs apart at radius 35, tighter than any inflated wall is thick.
+    local function fitRadius(cx, cz)
+        local r = CIRCLE_RADIUS
+        while r >= CIRCLE_MIN_RADIUS do
+            local fits = true
+            for k = 0, 95 do
+                local a = (k / 96) * math.pi * 2
+                if not isInsideSafe(cx + math.cos(a) * r, cz + math.sin(a) * r) then
+                    fits = false
+                    break
+                end
+            end
+            if fits then return r end
+            r = r - 1
+        end
+        return CIRCLE_MIN_RADIUS
+    end
+
+    -- Try the unit centroid first, then nearby centres (a wall may cut through the ideal circle)
+    local offsets = { { 0, 0 } }
+    for dx = -12, 12, 4 do
+        for dz = -12, 12, 4 do
+            if not (dx == 0 and dz == 0) then offsets[#offsets + 1] = { dx, dz } end
+        end
+    end
+    table.sort(offsets, function(p, q) return p[1] * p[1] + p[2] * p[2] < q[1] * q[1] + q[2] * q[2] end)
+
+    local bestScore, bestX, bestZ, bestR = -math.huge, baseX, baseZ, CIRCLE_MIN_RADIUS
+    for _, o in ipairs(offsets) do
+        local cx, cz = baseX + o[1], baseZ + o[2]
+        if isInsideSafe(cx, cz) then
+            local r = fitRadius(cx, cz)
+            local score = r - 0.3 * math.sqrt(o[1] * o[1] + o[2] * o[2])   -- big circle, but stay near the units
+            if score > bestScore then bestScore, bestX, bestZ, bestR = score, cx, cz, r end
+            if r >= CIRCLE_RADIUS then break end   -- ideal circle fits at the nearest centre
+        end
+    end
+
+    circleCX, circleCZ, circleR = bestX, bestZ, bestR
+    pathLook = math.min(LOOKAHEAD, bestR * 0.6)   -- short lookahead keeps the path a true circle
+    lastBestDir = nil
+    print(string.format("[Circle] centre (%.1f, %.1f) radius %.1f (%.0f studs across)", bestX, bestZ, bestR, bestR * 2))
+end
+rebuildCircle()
+
+-- ==================== CHARACTER ====================
+local function cacheCharacterParts(char)
+    cachedHRP = nil
+    cachedHum = nil
+    lastMoveTarget = nil
+    lastMoveTime = 0
+    lastBestDir = nil
+    breakoutDir = nil
+    lastMoveDir = nil
+    stuckAnchorPos = nil
+    stuckAnchorTime = 0
+    for _, c in ipairs(charConns) do pcall(function() c:Disconnect() end) end
+    charConns = {}
+    charPartSet = {}
+    if not char then return end
+    cachedHRP = char:WaitForChild("HumanoidRootPart", 5)
+    cachedHum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then charPartSet[part] = true end
+    end
+    -- the game keeps adding and removing parts on the character (effects, tools...): track both ways
+    charConns[1] = registerConnection(char.DescendantAdded:Connect(function(desc)
+        if desc:IsA("BasePart") then charPartSet[desc] = true end
+    end))
+    charConns[2] = registerConnection(char.DescendantRemoving:Connect(function(desc)
+        charPartSet[desc] = nil
+        _G.GTD_NOCLIP_PARTS[desc] = nil
+    end))
+    task.defer(detectWalkablePlatformBounds, true)
+end
+
+if LocalPlayer.Character then task.spawn(cacheCharacterParts, LocalPlayer.Character) end
+registerConnection(LocalPlayer.CharacterAdded:Connect(cacheCharacterParts))
+
+-- NOCLIP: every physics step, switch collision off on all character parts (and remember which)
+registerConnection(RunService.Stepped:Connect(function()
+    if shouldStop() or not NOCLIP_ENABLED or not cachedHRP or not cachedHRP.Parent then return end
+    local vel = cachedHRP.AssemblyLinearVelocity
+    if math.abs(vel.Y) > 0.01 then
+        cachedHRP.AssemblyLinearVelocity = Vector3.new(vel.X, 0, vel.Z)
+    end
+    local touched = _G.GTD_NOCLIP_PARTS
+    for part in pairs(charPartSet) do
+        if part.Parent and part.CanCollide then
+            part.CanCollide = false
+            touched[part] = true
+        end
+    end
+end))
+
+-- ==================== EVENT-DRIVEN ENEMY TRACKER ====================
+local function trackEntity(child, attempt)
+    if child.Name:sub(1, #ENEMY_PREFIX) ~= ENEMY_PREFIX then return end
+    local root = child:IsA("BasePart") and child
+        or (child:IsA("Model") and (child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart")))
+    if not root then
+        -- Model parts may not have replicated yet — retry a few times
+        attempt = (attempt or 0) + 1
+        if attempt <= 40 then
+            task.delay(0.03, function()
+                if child.Parent and not shouldStop() then trackEntity(child, attempt) end
+            end)
+        end
+        return
+    end
+
+    activeEnemies[child] = {
+        root    = root,
+        hum     = child:FindFirstChildOfClass("Humanoid"),
+        lastPos = root.Position,
+        lastT   = os.clock(),
+        vx      = 0,
+        vz      = 0,
+        behind  = false,
+        samples = 0,
+    }
+end
+
+local function untrackEntity(child)
+    activeEnemies[child] = nil
+end
+
+local function bindEntitiesFolder()
+    local contexts = workspace:FindFirstChild("Contexts")
+    if not contexts then return false end
+    for _, folder in ipairs(contexts:GetChildren()) do
+        local entities = folder:FindFirstChild("Entities")
+        if not entities then
+            local map = folder:FindFirstChild("Map")
+            entities = map and map:FindFirstChild("Entities")
+        end
+        if entities then
+            if entitiesFolder == entities then return true end
+
+            -- Drop connections from the previous folder so events never double-fire
+            for _, c in ipairs(folderConns) do pcall(function() c:Disconnect() end) end
+            folderConns = {}
+
+            entitiesFolder = entities
+            activeEnemies = {}
+            for _, child in ipairs(entities:GetChildren()) do
+                trackEntity(child)
+            end
+            folderConns[1] = registerConnection(entities.ChildAdded:Connect(trackEntity))
+            folderConns[2] = registerConnection(entities.ChildRemoved:Connect(untrackEntity))
+            task.defer(detectWalkablePlatformBounds, false)   -- async + throttled
+            return true
+        end
+    end
+    return false
+end
+
+-- Builds the list of enemies that matter RIGHT NOW: in front of you or to your sides.
+-- Enemies behind you (relative to the lap heading) are dropped completely.
+local function updateEnemySnapshots(now, hrpPos)
+    if not entitiesFolder or not entitiesFolder.Parent then
+        if now - lastBindTry > 1 then
+            lastBindTry = now
+            entitiesFolder = nil
+            bindEntitiesFolder()
+        end
+    end
+
+    local cullSq = ENEMY_CULL_RADIUS * ENEMY_CULL_RADIUS
+    local bosses = 0
+    local n = 0
+
+    for enemy, data in pairs(activeEnemies) do
+        local root = data.root
+        if not enemy.Parent or not root.Parent then
+            activeEnemies[enemy] = nil
+        elseif not data.hum or data.hum.Health > 0 then
+            if data.isBoss == nil then   -- checked once per enemy: "boss" anywhere in the name
+                local nm = string.lower(enemy.Name)
+                data.isBoss = nm:sub(1, #ENEMY_PREFIX) == ENEMY_PREFIX and string.find(nm, BOSS_SUFFIX, 1, true) ~= nil
+            end
+            if data.isBoss then bosses = bosses + 1 end
+            local cur = root.Position
+
+            -- Velocity: physics velocity if available, else finite difference over REAL elapsed time
+            data.samples = data.samples + 1
+            local elapsed = now - data.lastT
+            local av = root.AssemblyLinearVelocity
+            local rawVx, rawVz, known
+            if av.X * av.X + av.Z * av.Z > 0.25 then
+                rawVx, rawVz, known = av.X, av.Z, true
+            elseif elapsed > 0.004 and elapsed < 0.6 then   -- 0.6: a 10 FPS frame (or a lag spike) still counts
+                rawVx = (cur.X - data.lastPos.X) / elapsed
+                rawVz = (cur.Z - data.lastPos.Z) / elapsed
+                known = (rawVx * rawVx + rawVz * rawVz) > 0.25
+            else
+                rawVx, rawVz, known = data.vx, data.vz, false   -- no usable sample: keep the old velocity
+            end
+            data.lastPos = cur
+            data.lastT = now
+
+            if data.samples == 1 and not known and hrpPos then
+                -- Brand-new enemy, velocity unknown: assume the WORST (rushing straight at us) until we measure it.
+                -- (It used to start at 0 = "standing still", so a fast enemy looked harmless for the first frames.)
+                local rx, rz = hrpPos.X - cur.X, hrpPos.Z - cur.Z
+                local m = math.sqrt(rx * rx + rz * rz)
+                if m > 0.01 then
+                    data.vx = rx / m * NEW_ENEMY_ASSUMED_SPEED
+                    data.vz = rz / m * NEW_ENEMY_ASSUMED_SPEED
+                end
+            elseif data.samples == 1 then
+                data.vx, data.vz = rawVx, rawVz
+            else
+                -- Smoothed velocity (EMA), but learn fast while the enemy is new
+                -- frame-rate independent: same smoothing per SECOND at 10 FPS as at 60 FPS
+                local base = (data.samples <= 4) and NEW_ENEMY_SMOOTHING or VEL_SMOOTHING
+                local a = 1 - (1 - base) ^ math.clamp(elapsed * 60, 1, 30)
+                data.vx = data.vx + (rawVx - data.vx) * a
+                data.vz = data.vz + (rawVz - data.vz) * a
+            end
+
+            local skip = false
+            local closingSpeed, distNow = 0, math.huge
+            local relUx, relUz = 0, 0
+
+            if hrpPos then
+                local rx, rz = cur.X - hrpPos.X, cur.Z - hrpPos.Z   -- enemy relative to us
+                local dsq = rx * rx + rz * rz
+                if dsq > cullSq then
+                    skip = true
+                else
+                    distNow = math.sqrt(dsq)
+                    if distNow > 0.01 then
+                        -- enemy velocity component pointing at us
+                        closingSpeed = math.max(0, -(data.vx * rx + data.vz * rz) / distNow)
+                        relUx, relUz = rx / distNow, rz / distNow
+
+                        if IGNORE_BEHIND then
+                            local cosA = (rx * fwdX + rz * fwdZ) / distNow
+                            if data.behind then
+                                if cosA > BEHIND_EXIT_COS then data.behind = false end
+                            elseif cosA < BEHIND_ENTER_COS then
+                                data.behind = true
+                            end
+                            if data.behind and distNow > BEHIND_TRACK_RADIUS then skip = true end
+                        end
+                    end
+                end
+            end
+
+            if not skip then
+                local ttc = (closingSpeed > 0.25) and math.max(0.05, (distNow - closingSpeed * lagComp) / closingSpeed) or 999
+                local ttcMult = 1
+                if ttc < TTC_WINDOW then
+                    ttcMult = 1 + ((TTC_WINDOW - ttc) / TTC_WINDOW) * (TTC_MAX_WEIGHT - 1)
+                end
+                local closing = closingSpeed > 0.5
+
+                n = n + 1
+                local s = enemySnapshots[n]
+                if not s then s = {}; enemySnapshots[n] = s end
+                -- project the enemy forward by our reaction latency: what we see is already a little old
+                s.x, s.z   = cur.X + data.vx * lagComp, cur.Z + data.vz * lagComp
+                s.vx, s.vz = data.vx, data.vz
+                s.px       = s.x + data.vx * PREDICTION_TIME
+                s.pz       = s.z + data.vz * PREDICTION_TIME
+                s.closing  = closing
+                s.ttc      = ttc
+                s.cs       = closingSpeed
+                s.mult     = (closing and CLOSING_BOOST or 1) * ttcMult
+                s.behind   = data.behind
+                s.dist     = distNow
+                s.rux, s.ruz = relUx, relUz
+            end
+        end
+    end
+    snapCount = n
+    aliveBossCount = bosses
+end
+
+-- ==================== REMOTE & UI CACHE ====================
+local cache = {
+    placeUnit         = nil,
+    autoUpgradeRemote = nil,
+    tickSpeedRemote   = nil,
+    autoSkipRemote    = nil,
+    voteRemote        = nil,
+    unitsLabel        = nil,
+    cashLabel         = nil,
+    againBtn          = nil,
+}
+local lastCacheRefresh = -math.huge
+
+local function findPath(root, ...)
+    local cur = root
+    for _, name in ipairs({ ... }) do
+        if not cur then return nil end
+        cur = cur:FindFirstChild(name)
+    end
+    return cur
+end
+
+local function getScreen()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    return findPath(pg, "GameGui", "Screen")
+end
+
+local function findDifficultyButton()
+    return findPath(getScreen(), "Middle", "DifficultyVote", "Items", "Frame", "Items", "Items", VOTE_DIFFICULTY)
+end
+
+-- Is this GUI object actually on screen (it and all ancestors visible, ScreenGui enabled)?
+local function isGuiShown(obj)
+    if not obj or not obj.Parent then return false end
+    if obj:IsA("GuiObject") and (obj.AbsoluteSize.X <= 0 or obj.AbsoluteSize.Y <= 0) then return false end
+    local cur = obj
+    while cur do
+        if cur:IsA("GuiObject") then
+            if not cur.Visible then return false end
+        elseif cur:IsA("LayerCollector") then
+            return cur.Enabled
+        end
+        cur = cur.Parent
+    end
+    return false
+end
+
+-- Safe: indexing a signal that doesn't exist on the object used to throw outside any pcall
+local function clickButton(btn)
+    if not btn or not firesignal then return false end
+    for _, sigName in ipairs({ "MouseButton1Click", "Activated" }) do
+        local okSig, sig = pcall(function() return btn[sigName] end)
+        if okSig and sig and pcall(firesignal, sig) then return true end
+    end
+    return false
+end
+
+local function refreshCache()
+    lastCacheRefresh = os.clock()
+    local RF = ReplicatedStorage:FindFirstChild("RemoteFunctions")
+    if RF then
+        cache.placeUnit         = RF:FindFirstChild("PlaceUnit")
+        cache.autoUpgradeRemote = RF:FindFirstChild("SetAutoUpgradeAll")
+        cache.voteRemote        = RF:FindFirstChild("PlaceDifficultyVote")
+    end
+    local RE = ReplicatedStorage:FindFirstChild("RemoteEvents")
+    if RE then
+        cache.tickSpeedRemote = RE:FindFirstChild("ChangeTickSpeed")
+        cache.autoSkipRemote  = RE:FindFirstChild("SetAutoSkip")
+    end
+
+    local screen = getScreen()
+    local bottom = findPath(screen, "Bottom")
+    cache.unitsLabel = bottom and bottom:FindFirstChild("Units")
+    cache.cashLabel  = bottom and (bottom:FindFirstChild("Cash") or bottom:FindFirstChild("Money"))
+    cache.againBtn   = findPath(screen, "Middle", "GameEnd", "Items", "Frame", "Actions", "Items", "Again")
+end
+
+-- Returns current units and (if the label reads "cur/max") the max units
+local function getUnitsInfo()
+    local lbl = cache.unitsLabel
+    if (not lbl or not lbl.Parent) and (os.clock() - lastCacheRefresh) > 0.5 then   -- throttled
+        refreshCache()
+        lbl = cache.unitsLabel
+    end
+    if not lbl then return 0, nil end
+    local clean = string.gsub(lbl.Text, "%s+", "")
+    local cur, max = string.match(clean, "^(%d+)/(%d+)")
+    if cur then return tonumber(cur), tonumber(max) end
+    return tonumber(string.match(clean, "^(%d+)")) or 0, nil
+end
+
+local function getUnitsCount()
+    return (getUnitsInfo())
+end
+
+-- Wait until a label's Text changes or the timeout hits, whichever is first
+local function waitForLabelChange(label, timeout)
+    if not label or not label.Parent then task.wait(timeout) return end
+    local ev = Instance.new("BindableEvent")
+    local conn = label:GetPropertyChangedSignal("Text"):Connect(function() ev:Fire() end)
+    local timer = task.delay(timeout, function() ev:Fire() end)
+    ev.Event:Wait()
+    conn:Disconnect()
+    task.cancel(timer)
+    ev:Destroy()
+end
+
+-- ==================== AUTO DIFFICULTY ====================
+local function tryVoteDifficulty()
+    if not AUTODIFFICULTY or shouldStop() then return false end
+    refreshCache()
+
+    local btn = findDifficultyButton()
+    if btn and isGuiShown(btn) and clickButton(btn) then
+        print("✅ Voted difficulty (" .. VOTE_DIFFICULTY .. ") via UI button")
+        return true
+    end
+
+    -- Fallback: the remote, using the newest context
+    if cache.voteRemote then
+        local contexts = workspace:FindFirstChild("Contexts")
+        local kids = contexts and contexts:GetChildren()
+        local ctx = kids and kids[#kids]
+        local ok = pcall(function()
+            if ctx then
+                cache.voteRemote:InvokeServer(ctx, VOTE_DIFFICULTY)
+            else
+                cache.voteRemote:InvokeServer(VOTE_DIFFICULTY)
+            end
+        end)
+        if ok then print("✅ Voted difficulty (" .. VOTE_DIFFICULTY .. ") via remote") end
+        return ok
+    end
+    return false
+end
+
+-- Votes only while the vote UI is really showing (it used to click a hidden button every 2s forever)
 task.spawn(function()
-    local lastPlaceId = game.PlaceId
-    while true do
-        if game.PlaceId == LOBBY_PLACE_ID then
-            isTeleporting     = false
-            isSpammingRestart = false
-            resetRoundState()
+    local lastVote = -math.huge
+    while AUTODIFFICULTY and not shouldStop() do
+        task.wait(1)
+        local btn = findDifficultyButton()
+        if btn and isGuiShown(btn) and (os.clock() - lastVote) > 3 then
+            lastVote = os.clock()
+            if clickButton(btn) then
+                print("✅ Fired: Difficulty (" .. VOTE_DIFFICULTY .. ") UI button")
+            end
         end
-
-        if game.PlaceId ~= lastPlaceId then
-            lastPlaceId = game.PlaceId
-            refreshRemoteCache()
-            task.defer(refreshUICache)
-        end
-
-        adaptiveWait(1.2)
     end
 end)
 
-startAntiAfk()
-startAutoCleanup()
-monitorGameState()
+local function fireStartupRemotes()
+    local deadline = os.clock() + 10
+    while os.clock() < deadline do
+        if shouldStop() then return end
+        if not cache.tickSpeedRemote or not cache.tickSpeedRemote.Parent
+           or not cache.autoSkipRemote or not cache.autoSkipRemote.Parent then
+            refreshCache()
+        end
+        if cache.tickSpeedRemote and cache.autoSkipRemote then
+            pcall(function() cache.tickSpeedRemote:FireServer(2) end)
+            pcall(function() cache.autoSkipRemote:FireServer(true) end)
+            print("[Startup] Remotes fired (TickSpeed=2, AutoSkip=true)")
+            return
+        end
+        task.wait(0.5)
+    end
+end
 
-print("✅ GTD HALLOWEEN FARM SCRIPT LOADED (INFINITE FARM)")
-print("✅ Total Matches: " .. totalMatchesFinished)
-print("✅ Lobby Remote Suffix: sequential walk " .. LOBBY_REMOTE_SUFFIX_MIN .. "-" .. LOBBY_REMOTE_SUFFIX_MAX .. " every " .. LOBBY_SUFFIX_REROLL_GAP .. "s")
-print("✅ Join pad (fixed): " .. tostring(JOIN_PAD_POS) .. " — UI clicks handle the join")
-print("✅ Axolotl Cave and Castle skipped; target = 13 units")
-print("✅ Join fail-safe: Bounce via (" .. tostring(BOUNCE_POS) .. ") → back to pad")
-print("✅ AutoUpgrade: one-shot AutoUpgradeAll toggle after all 13 units placed")
-print("✅ Graphics: only changed while in lobby (skipped if already in-game)")
-print("✅ Unit placement: success/error logged per unit")
+-- ==================== WORKSPACE-AWARE UNIT RECOVERY ====================
+-- Nearest-slot matching with a tight radius (old radius 6 > spacing between units, so
+-- neighbouring spikes were matched to each other's slot and the wrong one got "re-placed").
+local function computeMissingSlots()
+    local placed = {}
+    local placedPerType = {}
+
+    local searchRoots = { entitiesFolder, workspace:FindFirstChild("Units"), workspace:FindFirstChild("Towers") }
+    for i = 1, 3 do                       -- numeric loop: ipairs stops at the first nil root
+        local folder = searchRoots[i]
+        if folder then
+            for _, obj in ipairs(folder:GetChildren()) do
+                if obj.Name:sub(1, 5) == "unit_" then
+                    local pos = obj:IsA("BasePart") and obj.Position
+                        or (obj:IsA("Model") and obj:GetPivot().Position)
+                    if pos then
+                        placed[#placed + 1] = { name = obj.Name, x = pos.X, z = pos.Z }
+                        placedPerType[obj.Name] = (placedPerType[obj.Name] or 0) + 1
+                    end
+                end
+            end
+        end
+    end
+
+    local used, matchedSlot = {}, {}
+    for slotIdx, slot in ipairs(unitSequence) do
+        local bestP, bestD = nil, slot.MatchR * slot.MatchR
+        for pIdx, p in ipairs(placed) do
+            if not used[pIdx] and p.name == slot.Name then
+                local dx, dz = p.x - slot.BaseX, p.z - slot.BaseZ
+                local d = dx * dx + dz * dz
+                if d < bestD then bestD, bestP = d, pIdx end
+            end
+        end
+        if bestP then
+            used[bestP] = true
+            matchedSlot[slotIdx] = true
+        end
+    end
+
+    -- missing = slot has no unit AND that unit type isn't already at full count
+    local missing = {}
+    for idx, slot in ipairs(unitSequence) do
+        if not matchedSlot[idx] and (placedPerType[slot.Name] or 0) < expectedPerType[slot.Name] then
+            missing[idx] = true
+        end
+    end
+    return missing
+end
+
+local function findNextMissingUnitIndex(startFrom)
+    local missing = computeMissingSlots()
+    for offset = 0, SEQ_LEN - 1 do
+        local idx = (((startFrom or 1) - 1 + offset) % SEQ_LEN) + 1
+        if missing[idx] then return idx end
+    end
+    return nil
+end
+
+-- ==================== EVENT-DRIVEN PLACEMENT ====================
+local function tryPlaceUnit(index, useRandom5Pct)
+    local unit = unitSequence[index]
+    if not unit then return false end
+    if not cache.placeUnit or not cache.placeUnit.Parent then refreshCache() end
+    if not cache.placeUnit then return false end
+
+    local params = buildUnitParams(unit.BaseX, unit.BaseY, unit.BaseZ,
+        unit.Attempt, unit.FastPlaced, useRandom5Pct)
+
+    local beforeCount = getUnitsCount()
+    local placedEvent = Instance.new("BindableEvent")
+    local countConn
+
+    if cache.unitsLabel then
+        countConn = cache.unitsLabel:GetPropertyChangedSignal("Text"):Connect(function()
+            if getUnitsCount() > beforeCount then placedEvent:Fire(true) end
+        end)
+    end
+
+    local okCall, res = pcall(function()
+        return cache.placeUnit:InvokeServer(unit.Name, params)
+    end)
+    if not okCall then
+        warn(string.format("[Place] #%d %s invoke error: %s", index, unit.Name, tostring(res)))
+    end
+
+    -- Label may already have updated while InvokeServer yielded
+    if getUnitsCount() > beforeCount then
+        if countConn then countConn:Disconnect() end
+        placedEvent:Destroy()
+        return true
+    end
+
+    local timer = task.delay(PLACE_TIMEOUT, function() placedEvent:Fire(false) end)
+    local success = placedEvent.Event:Wait()
+    task.cancel(timer)
+    if countConn then countConn:Disconnect() end
+    placedEvent:Destroy()
+    return success
+end
+
+-- LOST-UNIT RECOVERY: fire the place remote for EVERY slot (we don't know which unit the boss deleted).
+-- Slots the scan believes are missing go first; the rest follow. Occupied slots simply get rejected by the
+-- server. Stops as soon as the counter is full, hits 0 (new round) or the game ends.
+local function sweepAllSlots(useJitter)
+    if not cache.placeUnit or not cache.placeUnit.Parent then refreshCache() end
+    if not cache.placeUnit then return 0 end
+
+    local missing = computeMissingSlots()
+    local order = {}
+    for idx = 1, SEQ_LEN do if missing[idx] then order[#order + 1] = idx end end
+    for idx = 1, SEQ_LEN do if not missing[idx] then order[#order + 1] = idx end end
+
+    local placedNow = 0
+    for _, idx in ipairs(order) do
+        if shouldStop() then break end
+        local before, maxUnits = getUnitsInfo()
+        if before >= UNIT_TARGET or before == 0 or maxUnits == 0 then break end
+
+        local unit = unitSequence[idx]
+        local params = buildUnitParams(unit.BaseX, unit.BaseY, unit.BaseZ, unit.Attempt, unit.FastPlaced, useJitter)
+        pcall(function() cache.placeUnit:InvokeServer(unit.Name, params) end)
+
+        if getUnitsCount() <= before then task.wait(0.06) end   -- give the counter a moment to update
+        local after = getUnitsCount()
+        if after > before then
+            placedNow = placedNow + 1
+            print(string.format("[Recovery] #%d %s ✅ → %d/%d", idx, unit.Name, after, UNIT_TARGET))
+        end
+    end
+    return placedNow
+end
+
+local function enableAutoUpgradeAll()
+    if not cache.autoUpgradeRemote or not cache.autoUpgradeRemote.Parent then refreshCache() end
+    local remote = cache.autoUpgradeRemote
+    if not remote then return false, "remote missing" end
+    return pcall(function() remote:InvokeServer(true) end)
+end
+
+-- Every 10 seconds while > 10 units are placed, re-assert SetAutoUpgradeAll(true)
+task.spawn(function()
+    while not shouldStop() do
+        local count = getUnitsCount()
+        if count > AUTO_UPGRADE_MIN and gameRunning then
+            local ok, err = enableAutoUpgradeAll()
+            if ok then
+                if VERBOSE then print(string.format("[AutoUpgrade] SetAutoUpgradeAll(true) fired (%d units > %d)", count, AUTO_UPGRADE_MIN)) end
+            else
+                warn("[AutoUpgrade] Failed to invoke SetAutoUpgradeAll: " .. tostring(err))
+            end
+            task.wait(AUTO_UPGRADE_PERIOD)
+        else
+            task.wait(0.5)
+        end
+    end
+end)
+
+-- ==================== STEERING ====================
+-- Threat of enemies' short-horizon predicted positions around a perimeter point
+local function arcThreat(ptX, ptZ, enemies, n)
+    local total = 0
+    for i = 1, n do
+        local e = enemies[i]
+        local dx, dz = e.px - ptX, e.pz - ptZ
+        local dsq = dx * dx + dz * dz
+        if not e.behind and dsq < SCAN_RADIUS_SQ then
+            local w = (SCAN_RADIUS - math.sqrt(dsq)) * (e.closing and CLOSING_BOOST or 1)
+            if e.ttc < TTC_WINDOW then w = w * 1.3 end
+            total = total + w
+        end
+    end
+    return total
+end
+
+-- A direction is "safe to start on" when its first probe stays on the area and it doesn't hit a wall/spawner right away
+local function routeSafe(px, pz, dX, dZ)
+    if not isInsideSafe(px + dX * PROBE_DIST[1], pz + dZ * PROBE_DIST[1]) then return false end
+    if #walls > 0 and wallHitDist(px, pz, dX, dZ, WALL_HARD_DIST) then return false end
+    if #spawners > 0 and spawnerHitDist(px, pz, dX, dZ, SPAWNER_HARD_DIST) then return false end
+    return true
+end
+
+-- PACKS: how bad is it to run this way because of GROUPS of enemies on the route?
+-- Returns the score cost and whether a big pack sits right ahead (route must not be used).
+local PACK_RADIUS_SQ = PACK_RADIUS * PACK_RADIUS
+local function packCost(px, pz, dX, dZ, walkSpeed, enemies, n)
+    if not PACK_ENABLED or n < PACK_MIN then return 0, false end
+    local cost, hard = 0, false
+    for k = 1, #PACK_PROBES do
+        local d = PACK_PROBES[k]
+        local qx, qz = px + dX * d, pz + dZ * d
+        local t = math.min(1.5, d / math.max(walkSpeed, 1))   -- when we would be there
+        local cnt = 0
+        for j = 1, n do
+            local e = enemies[j]
+            if e.dist <= PACK_SCAN then
+                local ex = e.x + e.vx * t - qx
+                local ez = e.z + e.vz * t - qz
+                if ex * ex + ez * ez < PACK_RADIUS_SQ then cnt = cnt + 1 end
+            end
+        end
+        if cnt >= PACK_MIN then
+            cost = cost + (cnt - 1) * (cnt - 1) * PACK_WEIGHT * PACK_PROBE_W[k]
+            if k == 1 and cnt >= PACK_HARD then hard = true end
+        end
+    end
+    return cost, hard
+end
+
+-- GET AWAY: the closest any enemy comes to you if you run this way for the next AWAY_TIMES seconds
+local function awayClearance(px, pz, dX, dZ, walkSpeed, enemies, n)
+    local clear = AWAY_CAP
+    local clearSq = clear * clear
+    for k = 1, #AWAY_TIMES do
+        local t = AWAY_TIMES[k]
+        local mx, mz = px + dX * walkSpeed * t, pz + dZ * walkSpeed * t   -- where you will be
+        for j = 1, n do
+            local e = enemies[j]
+            if e.dist <= ROUTE_ENEMY_RADIUS then
+                local ex = e.x + e.vx * t - mx                              -- where it will be, relative to you
+                local ez = e.z + e.vz * t - mz
+                local d2 = ex * ex + ez * ez
+                if d2 < clearSq then clearSq = d2 end
+            end
+        end
+    end
+    return math.sqrt(clearSq)
+end
+
+-- CORNERED: score EVERY direction by how many enemies would actually reach us (pass within BREAKOUT_CONTACT studs
+-- inside BREAKOUT_HORIZON seconds), prefer free room ahead, keep the previous choice, and return the best one.
+local function evaluateBreakout(posX, posZ, enemies, n, walkSpeed, forwardDir, minFwd, stickDir)
+    local bestDirB, bestCost = nil, math.huge
+    rotateDirs(ESCAPE_DIRS, ESCAPE_ANGLES, forwardDir.X, forwardDir.Z)
+    for c = 1, #ESCAPE_DIRS do
+        local dir = ESCAPE_DIRS[c]
+        local dX, dZ = dir.X, dir.Z
+        if dir:Dot(forwardDir) >= (minFwd or BREAKOUT_MIN_FWD) and routeSafe(posX, posZ, dX, dZ) then
+            local vpx, vpz = dX * walkSpeed, dZ * walkSpeed
+            local exposure, nearMiss = 0, 0
+            for j = 1, n do
+                local e = enemies[j]
+                if e.dist <= ROUTE_ENEMY_RADIUS and not (e.behind and (dX * e.rux + dZ * e.ruz) < BEHIND_TOWARD_COS) then
+                    local r0x, r0z = e.x - posX, e.z - posZ
+                    local rvx, rvz = e.vx - vpx, e.vz - vpz
+                    local rv2 = rvx * rvx + rvz * rvz
+                    local t = 0
+                    if rv2 > 0.0001 then
+                        t = -(r0x * rvx + r0z * rvz) / rv2
+                        if t < 0 then t = 0 elseif t > BREAKOUT_HORIZON then t = BREAKOUT_HORIZON end
+                    end
+                    local cx, cz = r0x + rvx * t, r0z + rvz * t
+                    local dmin = math.sqrt(cx * cx + cz * cz)
+                    if dmin < BREAKOUT_CONTACT then
+                        exposure = exposure + (e.closing and 1.25 or 1) * (1 + (1 - t / BREAKOUT_HORIZON) * 0.4)
+                    elseif dmin < BREAKOUT_CPA_SAFE then
+                        nearMiss = nearMiss + (BREAKOUT_CPA_SAFE - dmin) / BREAKOUT_CPA_SAFE
+                    end
+                end
+            end
+            local room = rayToArea(posX, posZ, dX, dZ, 24)
+            local pack = packCost(posX, posZ, dX, dZ, walkSpeed, enemies, n)   -- an escape must not lead into a pack
+            local away = AWAY_ENABLED and awayClearance(posX, posZ, dX, dZ, walkSpeed, enemies, n) * AWAY_WEIGHT * AWAY_EMERGENCY_MULT or 0
+            local cost = exposure * BREAKOUT_EXPOSURE_W + nearMiss * 25 + pack - away - room * BREAKOUT_ROOM_W - dir:Dot(forwardDir) * 8
+            if stickDir and dir:Dot(stickDir) > 0.92 then cost = cost - BREAKOUT_STICK end
+            if cost < bestCost then bestCost, bestDirB = cost, dir end
+        end
+    end
+    return bestDirB
+end
+
+-- FLEXIBLE LEASH: danger = some enemy will be inside its attack range within LEASH_DANGER_TIME seconds
+-- (closing in fast, or already that close). Danger → leash grows to LEASH_RADIUS * (1 + LEASH_FLEX) at once.
+-- No danger for LEASH_HOLD seconds → it shrinks back slowly, never below where you are now (no yank back).
+local function updateLeash(now, pos)
+    if not leashOn then return end
+    local dt = math.clamp(now - lastLeashT, 0, 0.5)
+    lastLeashT = now
+    local danger = breakoutDir ~= nil and now < breakoutUntil
+    if not danger then
+        for i = 1, snapCount do
+            local e = enemySnapshots[i]
+            if e.dist <= ENEMY_ATTACK_RANGE then
+                danger = true
+                break
+            end
+            if e.cs and e.cs > 0.25 and (e.dist - ENEMY_ATTACK_RANGE) / e.cs - lagComp < LEASH_DANGER_TIME then
+                danger = true
+                break
+            end
+        end
+    end
+    -- BOSS DANGER MODE: more than BOSS_DANGER_COUNT bosses alive → double the leash for as long as it lasts
+    if not massDanger and aliveBossCount > BOSS_DANGER_COUNT then
+        massDanger = true
+        print(string.format("[Leash] DANGER MODE: %d bosses → leash %.0f studs", aliveBossCount, LEASH_RADIUS * (1 + MASS_LEASH_FLEX)))
+    elseif massDanger and aliveBossCount <= BOSS_DANGER_COUNT then
+        massDanger = false
+        print(string.format("[Leash] danger mode over (%d bosses) → shrinking back", aliveBossCount))
+    end
+
+    -- shrink gradually toward `floor`, never below where you are right now
+    local function shrinkLeash(floor)
+        local lx, lz = pos.X - leashCX, pos.Z - leashCZ
+        local cur = math.sqrt(lx * lx + lz * lz)
+        local nr = math.max(leashR - LEASH_SHRINK_RATE * dt, cur + 1)
+        leashR = math.max(floor, math.min(leashR, nr))
+    end
+
+    local maxR = LEASH_RADIUS * (1 + (massDanger and math.max(MASS_LEASH_FLEX, LEASH_FLEX) or LEASH_FLEX))
+    if massDanger then danger = true end
+    if danger then
+        if leashR < maxR - 0.5 then
+            if VERBOSE then print(string.format("[Leash] danger → expanding to %.0f studs", maxR)) end
+            leashR = maxR
+        elseif leashR > maxR then
+            shrinkLeash(maxR)          -- was in danger mode: ease down to the normal +25% leash, no yank
+        end
+        leashDangerUntil = now + LEASH_HOLD
+    elseif now >= leashDangerUntil and leashR > LEASH_RADIUS then
+        shrinkLeash(LEASH_RADIUS)
+    end
+end
+
+-- SAFEST WAY BACK: used whenever the bot MUST head somewhere (back inside the leash/area, off a spawner,
+-- unstuck, everything blocked). It used to beeline there and ignore enemies — the "turns back into enemies" bug.
+-- Now it tries straight there and up to 80° either side (all still get you there) and takes the one that
+-- keeps enemies farthest away.
+local RETURN_ANGLES = { 0, 45, -45, 80, -80 }
+local function safestWay(px, pz, bx, bz)
+    local m = math.sqrt(bx * bx + bz * bz)
+    if m < 0.01 then return bx, bz end
+    bx, bz = bx / m, bz / m
+    local walkSpeed = (cachedHum and cachedHum.WalkSpeed > 0) and cachedHum.WalkSpeed or DEFAULT_WALKSPEED
+    local bestX, bestZ, bestS = bx, bz, -math.huge
+    for i = 1, #RETURN_ANGLES do
+        local a = math.rad(RETURN_ANGLES[i])
+        local c, sn = math.cos(a), math.sin(a)
+        local dx, dz = bx * c - bz * sn, bx * sn + bz * c
+        local clear = (snapCount > 0) and awayClearance(px, pz, dx, dz, walkSpeed, enemySnapshots, snapCount) or AWAY_CAP
+        local sc = clear * AWAY_WEIGHT + (dx * bx + dz * bz) * 20 -- far from enemies first, then most direct
+        if sc > bestS then bestS, bestX, bestZ = sc, dx, dz end
+    end
+    return bestX, bestZ
+end
+
+local function computeMoveTarget(hrp, now)
+    local pos = hrp.Position
+    local posX, posZ = pos.X, pos.Z
+
+    local inSpawner = insideSpawner(posX, posZ, math.max(0, SPAWNER_MARGIN - 1))   -- way too close to a spawn point
+    local outLeash = false
+    if leashOn then
+        local lx, lz = posX - leashCX, posZ - leashCZ
+        outLeash = lx * lx + lz * lz > (leashR + 1) * (leashR + 1)
+    end
+    if outLeash then outsideSince = outsideSince or (now - OUTSIDE_RETURN_TIME) end
+    if not insideArea(posX, posZ) or insideWall(posX, posZ, 0.5) or inSpawner or outLeash then   -- off the area, in a wall, or on a spawner
+        if not outsideSince then outsideSince = inSpawner and (now - OUTSIDE_RETURN_TIME) or now end
+        if ROAM_MODE or now - outsideSince >= OUTSIDE_RETURN_TIME then
+            lastBestDir = nil
+            local back = clampToArea(pos)
+            local bx, bz = back.X - posX, back.Z - posZ
+            if bx * bx + bz * bz < 0.0025 then return Vector3.new(back.X, pos.Y, back.Z) end
+            local dx, dz = safestWay(posX, posZ, bx, bz)          -- back in, but around the enemies
+            lastMoveDir = Vector3.new(dx, 0, dz)
+            return Vector3.new(posX + dx * MIN_RUN_DIST, pos.Y, posZ + dz * MIN_RUN_DIST)
+        end
+        local s_out = posToS(clampToArea(pos))
+        local target = sToPoint(s_out + pathLook * perimeterDir)
+        local clamped = clampToArea(Vector3.new(target.X, pos.Y, target.Z))
+        return Vector3.new(clamped.X, pos.Y, clamped.Z)
+    end
+    outsideSince = nil
+
+    local enemies, n = enemySnapshots, snapCount
+    local s_cur = posToS(pos)
+    local inwardDir = getInwardVectorFromPos(posX, posZ)
+    -- corner = an edge of the area within CORNER_MARGIN on BOTH axes
+    local blockedX = (not isFree(posX + CORNER_MARGIN, posZ)) or (not isFree(posX - CORNER_MARGIN, posZ))
+    local blockedZ = (not isFree(posX, posZ + CORNER_MARGIN)) or (not isFree(posX, posZ - CORNER_MARGIN))
+    local nearCorner = blockedX and blockedZ
+
+    -- ===== BATCH DETECTION: a clump of enemies in your lane → plan ONE wide detour =====
+    -- Measures how far the clump spreads to your left/right, picks the side that is cheaper
+    -- to clear (and actually has room before the wall), and keeps that side until it's passed.
+    local batchMode, detourDir = false, nil
+    if BATCH_ENABLED then
+        local perpX, perpZ = -fwdZ, fwdX
+        if n >= BATCH_MIN_COUNT then
+            local cnt, minLat, maxLat, nearestAlong = 0, math.huge, -math.huge, math.huge
+            for i = 1, n do
+                local e = enemies[i]
+                local rx, rz = e.px - posX, e.pz - posZ
+                local along = rx * fwdX + rz * fwdZ
+                local lat   = rx * perpX + rz * perpZ
+                if not e.behind and along > -4 and along < BATCH_RANGE and lat > -BATCH_LATERAL and lat < BATCH_LATERAL then
+                    cnt = cnt + 1
+                    if lat < minLat then minLat = lat end
+                    if lat > maxLat then maxLat = lat end
+                    if along < nearestAlong then nearestAlong = along end
+                end
+            end
+
+            if cnt >= BATCH_MIN_COUNT then
+                local reqPos = math.max(BATCH_MARGIN, maxLat + BATCH_MARGIN)    -- sidestep needed to pass on the +side
+                local reqNeg = math.max(BATCH_MARGIN, -minLat + BATCH_MARGIN)   -- ...and on the -side
+                local roomPos = rayToArea(posX, posZ,  perpX,  perpZ) - 2
+                local roomNeg = rayToArea(posX, posZ, -perpX, -perpZ) - 2
+                local costPos = reqPos + math.max(0, reqPos - roomPos) * 3      -- heavy cost if it doesn't fit
+                local costNeg = reqNeg + math.max(0, reqNeg - roomNeg) * 3
+                if now < batchUntil then                                        -- already detouring: keep the side
+                    if detourSide == 1 then costPos = costPos - BATCH_SIDE_STICK
+                    elseif detourSide == -1 then costNeg = costNeg - BATCH_SIDE_STICK end
+                end
+                detourSide = (costPos <= costNeg) and 1 or -1
+                if detourSide == 1 then
+                    detourLat = math.min(reqPos, math.max(roomPos, 3))
+                else
+                    detourLat = math.min(reqNeg, math.max(roomNeg, 3))
+                end
+                detourAlong = math.max(8, nearestAlong * 0.9)
+                batchUntil = now + BATCH_STICKY
+            end
+        end
+
+        if now < batchUntil and detourSide ~= 0 then
+            batchMode = true
+            -- Aim at a point beside the clump: far away = gentle arc, close = big turn
+            local ax = fwdX * detourAlong + perpX * detourSide * detourLat
+            local az = fwdZ * detourAlong + perpZ * detourSide * detourLat
+            local m = math.sqrt(ax * ax + az * az)
+            if m > 0.01 then detourDir = Vector3.new(ax / m, 0, az / m) end
+        else
+            detourSide = 0
+        end
+    end
+
+    -- Panic detection + flee vector (Schmitt trigger: harder to leave panic than enter it).
+    -- Only front/side enemies are in `enemies`, so enemies behind you never cause panic.
+    local walkSpeed = (cachedHum and cachedHum.WalkSpeed > 0) and cachedHum.WalkSpeed or DEFAULT_WALKSPEED
+
+    -- ANTI-FREEZE inputs: how fast am I really moving, how many FAST enemies are closing in, am I stalled?
+    local hv = hrp.AssemblyLinearVelocity
+    local speedNow = math.sqrt(hv.X * hv.X + hv.Z * hv.Z)
+    local velUX, velUZ = nil, nil
+    if speedNow > 4 then velUX, velUZ = hv.X / speedNow, hv.Z / speedNow end
+    local swarmCount, dangerNear = 0, false
+    local fastSq = (walkSpeed * SWARM_SPEED_FRAC) ^ 2
+    for i = 1, n do
+        local e = enemies[i]
+        if not e.behind then
+            if e.dist < STALL_DANGER_RADIUS then dangerNear = true end
+            if e.closing and e.dist < SWARM_RADIUS and (e.vx * e.vx + e.vz * e.vz) >= fastSq then
+                swarmCount = swarmCount + 1
+            end
+        end
+    end
+    local swarmMode = swarmCount >= SWARM_COUNT
+    if dangerNear and speedNow < walkSpeed * STALL_SPEED_FRAC then
+        stallSince = stallSince or now
+    else
+        stallSince = nil
+    end
+    -- at 10 FPS 0.2 s is only 2 frames: need at least 3 frames of evidence before calling it a stall
+    local stalled = stallSince ~= nil and (now - stallSince) >= math.max(STALL_TIME, frameDt * 3)
+    local panicSq = panicActive and PANIC_EXIT_SQ or PANIC_RADIUS_SQ
+    local inPanic, fleeX, fleeZ = false, 0, 0
+    local minTtc = 999   -- soonest time-to-impact among front/side enemies
+    for i = 1, n do
+        local e = enemies[i]
+        if not e.behind and e.ttc < minTtc then minTtc = e.ttc end
+        local dxC, dzC = posX - e.x,  posZ - e.z
+        local dxP, dzP = posX - e.px, posZ - e.pz
+        local dC = dxC * dxC + dzC * dzC
+        local dP = dxP * dxP + dzP * dzP
+        local useCur = dC <= dP
+        local d = useCur and dC or dP
+        if not e.behind and (d < panicSq or (e.ttc < 0.8 and d < DODGE_RADIUS_SQ)) then
+            inPanic = true
+            local dist = math.sqrt(math.max(d, 0.01))
+            local w = math.max(0.15, (PANIC_EXIT_RADIUS - dist) / PANIC_EXIT_RADIUS + 0.1)
+            local ax = useCur and dxC or dxP
+            local az = useCur and dzC or dzP
+            local fx, fz = ax / dist, az / dist
+
+            -- Fast chasers: running straight away never works, so sidestep their path
+            local spd = math.sqrt(e.vx * e.vx + e.vz * e.vz)
+            if e.closing and spd >= walkSpeed * 0.9 then
+                local perpX, perpZ = -e.vz / spd, e.vx / spd
+                if fx * perpX + fz * perpZ < 0 then perpX, perpZ = -perpX, -perpZ end
+                fx = perpX * 0.75 + fx * 0.25
+                fz = perpZ * 0.75 + fz * 0.25
+            end
+
+            fleeX = fleeX + fx * w * e.mult
+            fleeZ = fleeZ + fz * w * e.mult
+        end
+    end
+    panicActive = inPanic
+
+    -- EMERGENCY = a threat is about to hit: drop all hesitation (commitment, reverse penalty, narrow cone)
+    -- one frame of extra warning: at 10 FPS the next decision is 0.1 s away
+    local emergency = inPanic or minTtc < EMERGENCY_TTC + frameDt or swarmMode or stalled
+    emergencyNow = emergency
+
+    -- Smart perimeter reversal (off by default; only when calm and off cooldown)
+    if ALLOW_REVERSAL and not ROAM_MODE and not emergency and not (breakoutDir and now < breakoutUntil) and n > 0
+        and (now - lastReversalTime) > REVERSAL_COOLDOWN then
+        local ahead  = sToPoint(s_cur + REVERSAL_CHECK_ARC * perimeterDir)
+        local behind = sToPoint(s_cur - REVERSAL_CHECK_ARC * perimeterDir)
+        local aheadThreat  = arcThreat(ahead.X,  ahead.Z,  enemies, n)
+        local behindThreat = arcThreat(behind.X, behind.Z, enemies, n)
+
+        if aheadThreat > 20 and aheadThreat > (behindThreat * 1.75) then
+            perimeterDir = -perimeterDir
+            lastReversalTime = now
+            lastBestDir = nil
+        end
+    end
+
+    -- Desired direction: along the perimeter, pulled inward if near a corner
+    local targetOnPerim = sToPoint(s_cur + pathLook * perimeterDir)
+    local toPerim = Vector3.new(targetOnPerim.X - posX, 0, targetOnPerim.Z - posZ)
+    if toPerim.Magnitude < 0.5 then
+        targetOnPerim = sToPoint(s_cur + (pathLook * 2) * perimeterDir)
+        toPerim = Vector3.new(targetOnPerim.X - posX, 0, targetOnPerim.Z - posZ)
+    end
+    local desiredDir = (toPerim.Magnitude > 0.1) and toPerim.Unit or inwardDir
+    if ROAM_MODE then
+        -- ROAM: keep going the way you are going; past LEASH_SOFT start curving back toward your units
+        local hx, hz = fwdX, fwdZ
+        local dx2, dz2 = hx, hz
+        if leashOn then
+            local lx, lz = posX - leashCX, posZ - leashCZ
+            local ld = math.sqrt(lx * lx + lz * lz)
+            local soft = leashR * LEASH_SOFT
+            if ld > soft and ld > 0.01 then
+                local k = math.clamp((ld - soft) / (leashR - soft), 0, 1)
+                local tx, tz = -lz / ld, lx / ld                         -- tangent closest to the current heading
+                if tx * hx + tz * hz < 0 then tx, tz = -tx, -tz end
+                local ix, iz = -lx / ld, -lz / ld                        -- straight back toward the units
+                dx2 = hx * (1 - k) + (tx * 0.6 + ix * 0.4) * k * 2
+                dz2 = hz * (1 - k) + (tz * 0.6 + iz * 0.4) * k * 2
+            end
+        end
+        local dm = math.sqrt(dx2 * dx2 + dz2 * dz2)
+        desiredDir = (dm > 0.05) and Vector3.new(dx2 / dm, 0, dz2 / dm) or inwardDir
+    end
+    if nearCorner then
+        local peel = desiredDir * 0.55 + inwardDir * 0.45
+        if peel.Magnitude > 0.05 then desiredDir = peel.Unit end
+    end
+    local forwardDir = desiredDir
+    if batchMode and detourDir then desiredDir = detourDir end
+
+    if inPanic then
+        local flee = Vector3.new(fleeX, 0, fleeZ)
+        if flee.Magnitude > 0.05 then
+            local blend = flee.Unit + desiredDir * 0.35 + (nearCorner and inwardDir * 0.25 or Vector3.zero)
+            if blend.Magnitude > 0.05 then desiredDir = blend.Unit end
+        end
+    end
+
+    local alignWeight = emergency and 10 or (batchMode and BATCH_ALIGN_WEIGHT or 32)
+    local panicMult   = inPanic and 1.4 or 1
+    local hystBonus   = emergency and (STEER_HYSTERESIS * 0.3) or STEER_HYSTERESIS
+    local minFwd      = batchMode and BATCH_FORWARD_DOT or (nearCorner and CORNER_FORWARD_DOT or MIN_FORWARD_DOT)
+    if emergency then minFwd = math.min(minFwd, EMERGENCY_FORWARD_DOT) end   -- may turn much harder to escape
+    local reversePenalty = emergency and 0 or REVERSE_PENALTY
+    local hardProbes     = emergency and EMERGENCY_HARD_PROBES or HARD_PROBES
+    -- the chosen heading is held for a whole frame: pad the dodge radius by how far you travel in one
+    local dR          = (batchMode and BATCH_DODGE_RADIUS or DODGE_RADIUS) + math.min(LOWFPS_PAD_MAX, walkSpeed * frameDt)
+    local flex        = emergency and (DODGE_FLEX * 0.5) or DODGE_FLEX   -- half the flex when an enemy is about to hit
+    local horizon     = batchMode and BATCH_HORIZON or HORIZON_TIME
+    local commitTime   = batchMode and BATCH_COMMIT_TIME or COMMIT_TIME
+    local switchMargin = batchMode and BATCH_SWITCH_MARGIN or SWITCH_MARGIN
+
+    local bestDir, bestScore, bestIdx = desiredDir, -math.huge, 1
+    rotateDirs(CANDIDATE_DIRS, DIR_ANGLES, desiredDir.X, desiredDir.Z)   -- straight on + the side angles
+
+    for c = 1, NUM_CANDIDATES do
+        local dir = CANDIDATE_DIRS[c]
+        threats[c] = nil
+        if dir:Dot(forwardDir) < minFwd then
+            scores[c] = -math.huge   -- never run (far) backward
+            continue
+        end
+        local dX, dZ = dir.X, dir.Z
+        local score = dir:Dot(desiredDir) * alignWeight
+
+        -- Momentum: in an emergency keep going the way you already move (turning on the spot = standing still)
+        if emergency and velUX then
+            local vd = dX * velUX + dZ * velUZ
+            if vd > 0 then score = score + vd * MOMENTUM_BONUS end
+        end
+
+        -- Remembered sidestep side: when an enemy is dead ahead left and right look equal,
+        -- so keep the side already chosen instead of dithering
+        if emergency and dodgeSide ~= 0 and now < dodgeSideUntil then
+            local cr = forwardDir.X * dZ - forwardDir.Z * dX
+            if cr * dodgeSide > 0.25 then score = score + SIDE_COMMIT_BONUS end
+        end
+
+        if lastBestDir then
+            local dd = dir:Dot(lastBestDir)
+            if dd > 0.7 then
+                score = score + hystBonus * (dd - 0.7) / 0.3   -- graded: the closer to the current heading, the bigger
+            elseif dd < -0.5 then
+                score = score - reversePenalty
+            end
+        end
+
+        -- Near probe must stay strictly inside the boundary; far probes only get soft penalties
+        -- The first HARD_PROBES probes must stay inside the play area: dodging can never leave it.
+        -- Farther probes only get a soft penalty; probes hugging the edge get a small one.
+        local nearBlocked = false
+        for k = 1, 3 do
+            local d = PROBE_DIST[k]
+            local sx = posX + dX * d
+            local sz = posZ + dZ * d
+            if not isInsideSafe(sx, sz) then
+                if k <= hardProbes then
+                    nearBlocked = true
+                    break
+                end
+                score = score - PROBE_OOB[k]
+            elseif not isInsideSafe(sx, sz, 5) then
+                score = score - 6
+            end
+        end
+        if nearBlocked then
+            scores[c] = -math.huge
+            continue
+        end
+
+        -- Walls: a route that runs into a wall soon is never used; one that reaches a wall later is penalised
+        if WALLS_ENABLED and #walls > 0 then
+            local hit = wallHitDist(posX, posZ, dX, dZ, WALL_SOFT_DIST)
+            if hit then
+                if hit <= WALL_HARD_DIST then
+                    scores[c] = -math.huge
+                    continue
+                end
+                score = score - (WALL_SOFT_DIST - hit) * 10
+            end
+        end
+
+        -- Spawners: never start a route that runs into a spawn point's 5-stud margin soon; penalise ones that reach it later
+        if SPAWNERS_ENABLED and #spawners > 0 then
+            local hit = spawnerHitDist(posX, posZ, dX, dZ, SPAWNER_LOOK_DIST)
+            if hit then
+                if hit <= SPAWNER_HARD_DIST then
+                    scores[c] = -math.huge
+                    continue
+                end
+                score = score - (SPAWNER_LOOK_DIST - hit) * 6
+            end
+        end
+
+        -- Packs: a route that runs into a group of enemies is expensive; a big group right ahead is never used
+        local pCost, pHard = packCost(posX, posZ, dX, dZ, walkSpeed, enemies, n)
+        if pHard then score = score - PACK_HARD_PENALTY end
+        score = score - pCost
+
+        -- Threats: simulate this route and find the closest point of approach to every
+        -- (front/side) enemy, plus how far apart we end up.
+        -- FLEXIBLE DODGE DISTANCE: a route that barely turns may pass up to DODGE_FLEX (20%) closer; a hard turn needs the full radius.
+        -- → the bot prefers a small adjustment over a big swerve.
+        local turnT = math.min(1, 1 - dir:Dot(desiredDir))
+        local candR = dR * (1 - flex * (1 - turnT))
+        local candRSq = candR * candR
+
+        local vpx, vpz = dX * walkSpeed, dZ * walkSpeed
+        local threat = 0
+        for j = 1, n do
+            local e = enemies[j]
+            -- Far enemies cannot matter within the horizon; behind-enemies are ignored UNLESS this route turns toward them
+            if e.dist > ROUTE_ENEMY_RADIUS then continue end
+            if e.behind and (dX * e.rux + dZ * e.ruz) < BEHIND_TOWARD_COS then continue end
+            local r0x, r0z = e.x - posX, e.z - posZ
+            local rvx, rvz = e.vx - vpx, e.vz - vpz
+            local rv2 = rvx * rvx + rvz * rvz
+            local t = 0
+            if rv2 > 0.0001 then
+                t = -(r0x * rvx + r0z * rvz) / rv2
+                if t < 0 then t = 0 elseif t > horizon then t = horizon end
+            end
+            local cx, cz = r0x + rvx * t, r0z + rvz * t
+            local dMinSq = cx * cx + cz * cz
+            local fx, fz = r0x + rvx * horizon, r0z + rvz * horizon
+            local dEndSq = fx * fx + fz * fz
+
+            local th = 0
+            if dMinSq < candRSq then
+                local nrm = (candR - math.sqrt(dMinSq)) / candR
+                local urgency = 1 + (1 - t / horizon) * 0.6
+                th = th + nrm * nrm * urgency
+            end
+            if dEndSq < candRSq then
+                local ne = (candR - math.sqrt(dEndSq)) / candR
+                th = th + 0.6 * ne * ne
+            end
+            threat = threat + th * e.mult
+        end
+        score = score - threat * THREAT_SCALE * panicMult
+
+        -- Get away: reward the direction that keeps the nearest enemy farthest from you
+        if AWAY_ENABLED and n > 0 then
+            local clear = awayClearance(posX, posZ, dX, dZ, walkSpeed, enemies, n)
+            score = score + clear * AWAY_WEIGHT * (emergency and AWAY_EMERGENCY_MULT or 1)
+        end
+
+        scores[c] = score
+        threats[c] = threat
+        if score > bestScore then
+            bestScore = score
+            bestDir   = dir
+            bestIdx   = c
+        end
+    end
+
+    -- Every route was filtered out: step inward toward the platform interior
+    local allFiltered = false
+    if bestScore == -math.huge then
+        allFiltered = true
+        -- pick the direction with the most wall-free room (never blindly walk into a wall or spawner)
+        local bestFree, fallback = -math.huge, nil
+        for c = 1, NUM_CANDIDATES do
+            local dir = CANDIDATE_DIRS[c]
+            local free = wallHitDist(posX, posZ, dir.X, dir.Z, 30) or 30
+            if #spawners > 0 then free = math.min(free, spawnerHitDist(posX, posZ, dir.X, dir.Z, 30) or 30) end
+            free = free + dir:Dot(forwardDir) * 12   -- prefer to keep going forward, never U-turn
+            if n > 0 then free = free + awayClearance(posX, posZ, dir.X, dir.Z, walkSpeed, enemies, n) * 2 end
+            if isInsideSafe(posX + dir.X * 4, posZ + dir.Z * 4) and dir:Dot(forwardDir) > -0.5 and free > bestFree then
+                bestFree, fallback = free, dir
+            end
+        end
+        if not fallback then   -- nothing ahead is open: head inward, but around the enemies
+            local fx, fz = safestWay(posX, posZ, inwardDir.X, inwardDir.Z)
+            fallback = Vector3.new(fx, 0, fz)
+        end
+        bestDir = fallback
+    end
+
+    -- Direction commitment: hold the current heading briefly unless something is clearly better
+    -- (v4.0: also in emergencies, but short and with a bigger margin → no left/right flip-flop that leaves you standing still)
+    if lastBestDir and now < committedUntil and bestScore > -math.huge then
+        local commitIdx, commitDot = nil, -2
+        for c = 1, NUM_CANDIDATES do
+            local dd = CANDIDATE_DIRS[c]:Dot(lastBestDir)
+            if dd > commitDot then commitDot = dd; commitIdx = c end
+        end
+        local margin = emergency and EMERGENCY_SWITCH_MARGIN or switchMargin
+        if commitIdx and bestIdx ~= commitIdx and scores[commitIdx] > -math.huge and bestScore < scores[commitIdx] + margin then
+            bestIdx   = commitIdx
+            bestDir   = CANDIDATE_DIRS[commitIdx]
+            bestScore = scores[commitIdx]
+        end
+    end
+    if not lastBestDir or bestDir:Dot(lastBestDir) < 0.92 then
+        committedUntil = now + (emergency and EMERGENCY_COMMIT or commitTime)
+    end
+
+    -- remember which side we are dodging to
+    if emergency then
+        local cr = forwardDir.X * bestDir.Z - forwardDir.Z * bestDir.X
+        if math.abs(cr) > 0.25 then
+            dodgeSide = cr > 0 and 1 or -1
+            dodgeSideUntil = now + SIDE_COMMIT_TIME
+        end
+    end
+
+    -- ===== CORNERED → EMERGENCY ESCAPE ROUTE =====
+    -- Even the best normal route is dangerous (or none is left): stop weighing, count how many enemies each direction
+    -- would meet, take the emptiest one and COMMIT to it for BREAKOUT_COMMIT seconds.
+    local breakout = false
+    if BREAKOUT_ENABLED and n > 0 then
+        local bestThreat = allFiltered and math.huge or (threats[bestIdx] or 0)
+        -- cornered = best normal route is dangerous, OR a swarm of fast enemies is rushing in, OR we are stalled
+        local cornered = bestThreat >= CORNERED_THREAT or swarmMode or stalled
+        local prevDir = breakoutDir
+        if breakoutDir then
+            local held = now - breakoutStart
+            if now >= breakoutUntil or not routeSafe(posX, posZ, breakoutDir.X, breakoutDir.Z) or stalled
+                or (held >= BREAKOUT_MIN_HOLD and not cornered and bestThreat < CORNERED_THREAT * 0.5) then
+                breakoutDir = nil
+            end
+        end
+        if not breakoutDir and cornered then
+            local stick = (not stalled) and prevDir or nil   -- stalled: the old direction is not working, choose fresh
+            local bd = evaluateBreakout(posX, posZ, enemies, n, walkSpeed, forwardDir,
+                stalled and BREAKOUT_WIDE_FWD or BREAKOUT_MIN_FWD, stick)
+            if not bd then   -- nothing forward/side is open: a wider escape beats standing still
+                bd = evaluateBreakout(posX, posZ, enemies, n, walkSpeed, forwardDir, BREAKOUT_WIDE_FWD, stick)
+            end
+            if bd then
+                breakoutDir = bd
+                breakoutUntil = now + BREAKOUT_COMMIT
+                breakoutStart = now
+            end
+            if stalled then stallSince = now end   -- give the dash time to get going before re-checking
+        end
+        if breakoutDir then
+            breakout = true
+            bestDir = breakoutDir
+            committedUntil = now + EMERGENCY_COMMIT
+        end
+    else
+        breakoutDir = nil
+    end
+    if breakout then emergencyNow = true end
+
+    lastBestDir = bestDir
+
+    -- SMOOTHER HEADING 1: parabolic interpolation between the best ray and its two neighbours
+    local moveDir = bestDir
+    if REFINE_HEADING and not breakout and not allFiltered and bestScore > -math.huge then
+        local iL = (bestIdx - 2) % NUM_CANDIDATES + 1
+        local iR = bestIdx % NUM_CANDIDATES + 1
+        local sL, sC, sR = scores[iL], scores[bestIdx], scores[iR]
+        if sL and sR and sC and sL > -1e8 and sR > -1e8 and sC > -1e8 then
+            local denom = sL - 2 * sC + sR
+            if denom < -0.001 then
+                local off = math.clamp(0.5 * (sL - sR) / denom, -0.5, 0.5)
+                local ang = math.atan2(bestDir.Z, bestDir.X) + off * (2 * math.pi / NUM_CANDIDATES)
+                local rd = Vector3.new(math.cos(ang), 0, math.sin(ang))
+                if routeSafe(posX, posZ, rd.X, rd.Z) then moveDir = rd end
+            end
+        end
+    end
+
+    -- SMOOTHER HEADING 2: low-pass the heading (frame-rate independent). Emergencies and breakouts snap instantly.
+    if SMOOTH_ALPHA < 1 and lastMoveDir and not emergency and not breakout then
+        local dt = math.min(0.1, math.max(0, now - lastSmoothT))
+        local a = 1 - (1 - SMOOTH_ALPHA) ^ (dt * 60)
+        local mx = lastMoveDir.X * (1 - a) + moveDir.X * a
+        local mz = lastMoveDir.Z * (1 - a) + moveDir.Z * a
+        local mm = math.sqrt(mx * mx + mz * mz)
+        if mm > 0.2 then
+            mx, mz = mx / mm, mz / mm
+            if routeSafe(posX, posZ, mx, mz) then moveDir = Vector3.new(mx, 0, mz) end
+        end
+    end
+    lastSmoothT = now
+    lastMoveDir = moveDir
+
+    local lookDist = nearCorner and math.min(LOOKAHEAD, 10) or LOOKAHEAD
+    if USE_CIRCLE_PATH and not nearCorner then lookDist = math.min(LOOKAHEAD, CIRCLE_MOVE_LOOK) end
+    if WALLS_ENABLED and #walls > 0 then   -- stop the move target short of any wall on this heading
+        local hit = wallHitDist(posX, posZ, moveDir.X, moveDir.Z, lookDist + 2)
+        if hit then lookDist = math.max(MIN_RUN_DIST, hit - 1) end
+    end
+    if #spawners > 0 then                   -- ...and short of any spawn point's 5-stud margin
+        local hit = spawnerHitDist(posX, posZ, moveDir.X, moveDir.Z, lookDist + 2)
+        if hit then lookDist = math.max(MIN_RUN_DIST, hit - 1) end
+    end
+    local finalTarget = clampToArea(pos + moveDir * lookDist)
+    return Vector3.new(finalTarget.X, pos.Y, finalTarget.Z)
+end
+
+-- ==================== HEARTBEAT TRACKING + MOVEMENT ====================
+local steerSignal = RunService.PreSimulation or RunService.Heartbeat   -- PreSimulation: MoveTo applies THIS frame
+local lastDecideT = 0
+local function steerStep()
+    if shouldStop() then return end
+    local now = os.clock()
+
+    -- frame time (smoothed); a lag spike counts, a 5-second freeze doesn't wreck the numbers
+    if lastFrameT > 0 then
+        local dt = math.clamp(now - lastFrameT, 0, 0.5)
+        frameDt = frameDt + (dt - frameDt) * 0.3
+    end
+    lastFrameT = now
+    lagComp = LATENCY_COMP + frameDt * 0.5
+
+    -- Look for the map once a second ONLY until it is scanned and locked; after that this costs nothing
+    if not mapScanned and now - lastAreaSearch > 1 then
+        lastAreaSearch = now
+        detectWalkablePlatformBounds(false)
+    end
+
+    if not gameRunning then return end
+    if not cachedHRP or not cachedHRP.Parent or not cachedHum or not cachedHum.Parent or cachedHum.Health <= 0 then
+        return
+    end
+
+    -- Calm: decide STEER_HZ times a second (the last MoveTo keeps you walking in between).
+    -- Emergency: every frame. Late waves have 100+ enemies, so this is most of the CPU saved.
+    if not emergencyNow and now - lastDecideT < 1 / STEER_HZ then return end
+    lastDecideT = now
+
+    local pos = cachedHRP.Position
+
+    if ROAM_MODE then
+        if lastMoveDir then
+            fwdX, fwdZ = lastMoveDir.X, lastMoveDir.Z
+        else
+            local v = cachedHRP.AssemblyLinearVelocity
+            local sp = math.sqrt(v.X * v.X + v.Z * v.Z)
+            if sp > 2 then fwdX, fwdZ = v.X / sp, v.Z / sp end
+        end
+    else
+        fwdX, fwdZ = getForwardTangent(pos)
+    end
+    updateEnemySnapshots(now, pos)
+    updateLeash(now, pos)
+
+    -- Corner / obstacle stall check: barely moved over the window → nudge inward & jump
+    if not stuckAnchorPos or (now - stuckAnchorTime) >= STUCK_CHECK_WINDOW then
+        if stuckAnchorPos and (pos - stuckAnchorPos).Magnitude < STUCK_MIN_MOVE then
+            lastBestDir = nil
+            breakoutDir = nil
+            lastMoveDir = nil
+            committedUntil = 0
+            local inward = getInwardVectorFromPos(pos.X, pos.Z)
+            local ux, uz = safestWay(pos.X, pos.Z, inward.X, inward.Z)   -- unstuck, but not into enemies
+            local unstuckTarget = clampToArea(pos + Vector3.new(ux, 0, uz) * 10)
+            cachedHum:MoveTo(Vector3.new(unstuckTarget.X, pos.Y, unstuckTarget.Z))
+            if not NOCLIP_ENABLED and (now - lastJumpTime) >= 1.2 then
+                lastJumpTime = now
+                cachedHum.Jump = true
+            end
+        end
+        stuckAnchorPos = pos
+        stuckAnchorTime = now
+    end
+
+    local moveTarget = computeMoveTarget(cachedHRP, now)
+    if moveTarget then
+        local clampedTarget = clampToArea(moveTarget)
+        local movedEnough = (not lastMoveTarget) or ((clampedTarget - lastMoveTarget).Magnitude > MOVE_REFRESH_DIST)
+        local expired = (now - lastMoveTime) >= MOVE_REFRESH_AGE
+        if movedEnough or expired or emergencyNow then
+            lastMoveTarget = clampedTarget
+            lastMoveTime = now
+            cachedHum:MoveTo(clampedTarget)
+        end
+    end
+end
+
+-- An error in one frame must never spam the console or kill steering: catch it, warn at most every 5 s
+local lastSteerWarn = -math.huge
+registerConnection(steerSignal:Connect(function()
+    local ok, err = pcall(steerStep)
+    if not ok and os.clock() - lastSteerWarn > 5 then
+        lastSteerWarn = os.clock()
+        warn("[Steer] error (continuing): " .. tostring(err))
+    end
+end))
+
+-- ==================== WAVE TRACKER (win / loss) ====================
+-- Reads PlayerGui.GameGuiNoInset.Screen.Top.GameInfo.Content.Waves.Title ("Level 6 : Wave 12/50"),
+-- prints every new wave, and when the game restarts: last wave = max (50/50) → WIN, anything less → LOSS.
+local WAVE_POLL = 1
+local waveCur, waveMax, waveText = nil, nil, nil
+local resultRecorded = true        -- nothing to record until a wave of a new game is seen
+local wins, losses = 0, 0
+
+-- W Service Track stats: ONLY Wins and Losses (merged per call; a new server starts empty, so it is re-sent)
+local function trackStats()
+    if WService and WService.track then
+        pcall(WService.track, { Wins = wins, Losses = losses })
+    end
+end
+task.spawn(function()
+    while not shouldStop() do
+        trackStats()
+        task.wait(TRACK_EVERY)
+    end
+end)
+
+local function getWaveLabel()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    return findPath(pg, "GameGuiNoInset", "Screen", "Top", "GameInfo", "Content", "Waves", "Title")
+end
+
+local function parseWave(text)
+    local clean = string.gsub(text or "", "<[^>]->", "")          -- strip rich-text tags if any
+    local cur, max = string.match(clean, "[Ww]ave%s*(%d+)%s*/%s*(%d+)")
+    return tonumber(cur), tonumber(max), clean
+end
+
+local function recordGameResult(why)
+    if resultRecorded or not waveCur then return end
+    resultRecorded = true
+    local won = waveMax ~= nil and waveCur >= waveMax
+    if won then wins = wins + 1 else losses = losses + 1 end
+    print(string.format("[Result] %s — ended on wave %d/%s (%s) | Wins %d / Losses %d",
+        won and "🏆 WIN" or "❌ LOSS", waveCur, tostring(waveMax or "?"), why, wins, losses))
+    trackStats()   -- Track stats updates right away on every win / loss
+end
+
+task.spawn(function()
+    local lastText = nil
+    while not shouldStop() do
+        local lbl = getWaveLabel()
+        local text = lbl and lbl.Text
+        if text and text ~= lastText then
+            lastText = text
+            local cur, max, clean = parseWave(text)
+            if cur then
+                -- wave went DOWN (e.g. 23 → 1) without a restart being seen: the old game is over
+                if waveCur and cur < waveCur then recordGameResult("wave counter reset") end
+                if not waveCur or cur < waveCur then resultRecorded = false end   -- a new game started
+                if cur ~= waveCur or max ~= waveMax then
+                    print("[Wave] " .. clean)
+                end
+                waveCur, waveMax, waveText = cur, max, clean
+            end
+        end
+        task.wait(WAVE_POLL)
+    end
+end)
+
+-- ==================== GAME RESTART (one guarded pipeline) ====================
+local restarting      = false
+local lastRestartTime = -math.huge
+
+-- "Again" is considered up when the button exists and has its GamepadButton hint child
+local function isAgainReady()
+    local btn = cache.againBtn
+    return btn ~= nil and btn.Parent ~= nil and btn:FindFirstChild("GamepadButton") ~= nil
+end
+
+local function restartInner(reason)
+    print("[Restart] " .. reason .. " — clicking Again...")
+
+    -- 1) Click Again until the end screen goes away or a new game starts
+    local deadline = os.clock() + AGAIN_SPAM_TIMEOUT
+    local wasReady = false
+    while not shouldStop() and os.clock() < deadline do
+        refreshCache()
+        if isAgainReady() then wasReady = true end
+        if cache.againBtn and cache.againBtn.Parent then clickButton(cache.againBtn) end
+        task.wait(0.15)
+
+        local _, maxUnits = getUnitsInfo()
+        if maxUnits and maxUnits > 0 then break end          -- new game is running
+        if wasReady and not isAgainReady() then break end    -- end screen closed
+    end
+
+    -- 2) Wait, then vote difficulty
+    task.wait(VOTE_DELAY)
+    if shouldStop() then return end
+    tryVoteDifficulty()
+
+    -- 3) Fresh game: rebind enemy folder, refresh UI/remotes, re-send tick speed + auto skip
+    entitiesFolder = nil
+    lastBindTry = 0
+    bindEntitiesFolder()
+    task.delay(RESCAN_DELAY, rescanMap)   -- let the new game's map load, then scan it once and lock again
+    refreshCache()
+    task.spawn(fireStartupRemotes)
+end
+
+-- Returns true if a restart was actually performed
+local function restartGame(reason)
+    if restarting or not AUTORESTART or shouldStop() then return false end
+    if (os.clock() - lastRestartTime) < RESTART_COOLDOWN then return false end
+
+    recordGameResult(reason)   -- WIN if the last wave seen was 50/50, else LOSS
+    waveCur = nil              -- the next wave seen belongs to the new game
+
+    restarting = true
+    lastRestartTime = os.clock()
+    gameRunning = false
+
+    breakoutDir, lastMoveDir = nil, nil
+    local ok, err = pcall(restartInner, reason)
+    restarting = false
+    if not ok then warn("[Restart] error: " .. tostring(err)) end
+    return true
+end
+
+-- ==================== MAIN PLACEMENT LOOP ====================
+task.spawn(function()
+    refreshCache()
+    bindEntitiesFolder()
+    task.wait(1)
+
+    local fallbackIdx = 1
+    local gameActive  = false     -- true once we've seen max units > 0 in this game
+    local zeroSince   = nil
+    local lastCount   = nil       -- previous unit counter, for drop detection
+    local recoveryActive, recoveryStart, sweepNo = false, 0, 0
+
+    while not shouldStop() do
+        if (os.clock() - lastCacheRefresh) > 1 then refreshCache() end
+        local count, maxUnits = getUnitsInfo()
+        local t = os.clock()
+
+        if maxUnits and maxUnits > 0 then gameActive = true end
+        local overByUnits = gameActive and maxUnits == 0
+        if overByUnits then zeroSince = zeroSince or t else zeroSince = nil end
+        gameRunning = not overByUnits
+
+        -- Lost units (boss deleted some): counter fell but NOT to 0. A fall to 0 = new round → normal placing.
+        if RECOVERY_ENABLED then
+            if lastCount and count < lastCount and count > 0 and not overByUnits then
+                if not recoveryActive then
+                    print(string.format("[Recovery] units dropped %d → %d — trying every slot", lastCount, count))
+                    recoveryStart, sweepNo = t, 0
+                end
+                recoveryActive = true
+            end
+            if count == 0 or count >= UNIT_TARGET or overByUnits then
+                if recoveryActive and count >= UNIT_TARGET then
+                    print("[Recovery] all units back ✅")
+                end
+                recoveryActive = false
+            end
+            if recoveryActive and (t - recoveryStart) > RECOVERY_TIMEOUT then
+                warn("[Recovery] timed out — back to normal placing")
+                recoveryActive = false
+            end
+        end
+        lastCount = count
+
+        -- Game-over signals: max units stayed at 0, OR the end screen's Again button is showing
+        local confirmedOver = overByUnits and (t - zeroSince) >= GAME_OVER_CONFIRM
+        local againShown = isAgainReady() and isGuiShown(cache.againBtn)
+
+        local restartedNow = false
+        if confirmedOver or againShown then
+            restartedNow = restartGame(confirmedOver and "Game over (max units = 0)" or "Again button is showing")
+            if restartedNow then
+                gameActive, zeroSince, fallbackIdx = false, nil, 1
+                lastCount, recoveryActive = nil, false
+                lastBestDir, outsideSince = nil, nil
+            end
+        end
+
+        if restartedNow then
+            task.wait()
+
+        elseif overByUnits then
+            task.wait(0.2)   -- waiting out the confirm window / restart cooldown
+
+        elseif count >= UNIT_TARGET then
+            -- Wake instantly if a unit dies or the game ends (label changes), else poll slowly
+            waitForLabelChange(cache.unitsLabel, IDLE_POLL)
+
+        elseif recoveryActive then
+            -- Brute force: every slot, alternating exact / 5%-randomized sweeps
+            sweepNo = sweepNo + 1
+            local placedNow = sweepAllSlots(sweepNo % 2 == 0)
+            if placedNow == 0 and getUnitsCount() < UNIT_TARGET then
+                task.wait(FAIL_MIN_WAIT)
+                waitForLabelChange(cache.cashLabel, FAIL_MAX_WAIT)   -- probably short on cash: retry when it changes
+            else
+                task.wait()
+            end
+
+        else
+            local targetIdx = findNextMissingUnitIndex(fallbackIdx) or fallbackIdx
+            local ok = tryPlaceUnit(targetIdx, true)   -- first try: randomized up to PLACE_RANDOM_PCT
+
+            if ok then
+                print(string.format("[Place] #%d %s (random) ✅ → %d/%d",
+                    targetIdx, unitSequence[targetIdx].Name, getUnitsCount(), UNIT_TARGET))
+                fallbackIdx = (targetIdx % SEQ_LEN) + 1
+                task.wait()  -- one frame, then straight on to the next unit
+            else
+                -- Retries alternate EXACT / 5%-randomized, so a cash shortage never leaves
+                -- the unit permanently off its slot
+                local retries, aborted = 0, false
+                while not ok and retries < MAX_RANDOM_RETRIES and not shouldStop() do
+                    local curCount, curMax = getUnitsInfo()
+                    if (gameActive and curMax == 0) or curCount >= UNIT_TARGET then
+                        aborted = true
+                        break
+                    end
+
+                    retries = retries + 1
+                    task.wait(FAIL_MIN_WAIT)
+                    waitForLabelChange(cache.cashLabel, FAIL_MAX_WAIT)
+                    if shouldStop() then break end
+
+                    local jitter = (retries % 2 == 0)   -- retry 1 = EXACT spot (the random one may have been refused)
+                    ok = tryPlaceUnit(targetIdx, jitter)
+                    if ok then
+                        print(string.format("[Place] #%d %s (%s retry %d/%d) ✅ → %d/%d",
+                            targetIdx, unitSequence[targetIdx].Name, jitter and "random" or "exact",
+                            retries, MAX_RANDOM_RETRIES, getUnitsCount(), UNIT_TARGET))
+                        task.wait()
+                    end
+                end
+
+                if ok then
+                    fallbackIdx = (targetIdx % SEQ_LEN) + 1
+                elseif not aborted then
+                    warn(string.format("[Place] #%d %s failed after %d retries — advancing to next unit",
+                        targetIdx, unitSequence[targetIdx].Name, MAX_RANDOM_RETRIES))
+                    fallbackIdx = (targetIdx % SEQ_LEN) + 1
+                end
+            end
+        end
+    end
+end)
+
+-- ==================== IN-GAME SETTINGS (performance + privacy) ====================
+local DISABLE_3D_RENDERING = true
+local GAME_SETTINGS = {
+    { "st_graphics",      2 },   -- low graphics
+    { "st_map_cutscene",  2 },   -- no map cutscene
+    { "st_damage_text",   2 },   -- no damage numbers
+    { "st_spectate_mode", 3 },   -- others can't spectate you
+    { "st_join_requests", 3 },   -- others can't join your game
+}
+
+local function applyGameSettings()
+    if FPS_CAP and setfpscap then
+        pcall(setfpscap, FPS_CAP)
+    end
+    -- W Service: the game stays at FPS_CAP, but our Heartbeat/Stepped/PreSimulation handlers (steering, noclip)
+    -- get their own MOVE_FPS frames → smooth dodging for the cost of a 10 fps game
+    if MOVE_FPS and MOVE_FPS > 0 and WService and WService.setmovefps then
+        pcall(WService.setmovefps, MOVE_FPS)
+    end
+    if DISABLE_3D_RENDERING then
+        pcall(function() RunService:Set3dRenderingEnabled(false) end)
+        print("[Settings] 3D rendering disabled")
+    end
+
+    -- Wait up to 15s for the ChangeSetting remote to exist
+    local remote
+    local deadline = os.clock() + 15
+    while not shouldStop() and os.clock() < deadline do
+        local RF = ReplicatedStorage:FindFirstChild("RemoteFunctions")
+        remote = RF and RF:FindFirstChild("ChangeSetting")
+        if remote then break end
+        task.wait(0.5)
+    end
+    if not remote then
+        warn("[Settings] ChangeSetting remote not found — settings skipped")
+        return
+    end
+
+    for _, s in ipairs(GAME_SETTINGS) do
+        if shouldStop() then return end
+        local ok, err = pcall(function() remote:InvokeServer(s[1], s[2]) end)
+        if ok then
+            print(string.format("[Settings] %s = %d ✅", s[1], s[2]))
+        else
+            warn(string.format("[Settings] %s failed: %s", s[1], tostring(err)))
+        end
+    end
+end
+
+refreshCache()
+task.spawn(fireStartupRemotes)
+task.spawn(applyGameSettings)
+
+print("✅ GTD Toxic v3.6 Loaded (Placeable Area + Circle Kiting + Recovery + Walls + Fast Reaction)")
